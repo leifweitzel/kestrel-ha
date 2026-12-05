@@ -23,6 +23,7 @@ import bisect
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import urllib.request
@@ -48,6 +49,7 @@ PORT = int(os.environ.get("PORT", "8765"))
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 HA_API = os.environ.get("HA_API", "http://supervisor/core/api")
 CHUNK = 16 * 1024
+EVENING_PUBLIC_DIR = os.environ.get("MORNING_PUBLIC_DIR", "").replace("null", "")
 
 state = {"recording": None}
 state_lock = threading.Lock()
@@ -123,6 +125,22 @@ def record(path, end):
                 time.sleep(5)
 
 
+def publish_evening(path):
+    """Copies a finished recording to the public folder as abend.mp3 (same folder
+    as the morning audio), so it can be played from outside the home network."""
+    if not EVENING_PUBLIC_DIR or not path or not os.path.exists(path):
+        return
+    try:
+        os.makedirs(EVENING_PUBLIC_DIR, exist_ok=True)
+        target = os.path.join(EVENING_PUBLIC_DIR, "abend.mp3")
+        tmp = target + ".tmp"
+        shutil.copyfile(path, tmp)
+        os.replace(tmp, target)
+        log(f"evening recording published: {os.path.basename(path)} -> abend.mp3")
+    except Exception as exc:  # noqa: BLE001 - publishing is optional
+        log(f"publishing evening recording failed: {exc}")
+
+
 def scheduler():
     while True:
         try:
@@ -140,6 +158,7 @@ def scheduler():
             log(f"recording starts (late by {(now() - start).total_seconds():.0f}s)")
             record(path, end)
             log("recording finished")
+            publish_evening(path)
         except Exception as exc:  # noqa: BLE001
             log(f"scheduler error: {exc}")
             time.sleep(10)
@@ -360,6 +379,9 @@ def main():
     os.makedirs(REC_DIR, exist_ok=True)
     log(f"start: {START_TIME} for {DURATION_MIN} min, parts to {PART1_TO}/{PART2_TO}, part 3 from {PART3_FROM or '-'}, delay {DELAY}s")
     threading.Thread(target=scheduler, daemon=True).start()
+    last = latest_file()
+    if last and not is_active(last) and time.time() - os.path.getmtime(last) > 300:
+        threading.Thread(target=publish_evening, args=(last,), daemon=True).start()
     import morning  # optional second job, enabled via MORNING_FEED
     threading.Thread(target=morning.run, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
