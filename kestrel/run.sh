@@ -10,6 +10,12 @@ export PART2_TO="$(bashio::config 'part2_to')"
 if bashio::config.has_value 'part3_from'; then
   export PART3_FROM="$(bashio::config 'part3_from')"
 fi
+for pair in "CUTS:cuts" "WEEKEND_START_TIME:weekend_start_time" "WEEKEND_DURATION_MIN:weekend_duration_minutes" "WEEKEND_PART1_TO:weekend_part1_to" "WEEKEND_PART2_TO:weekend_part2_to" "WEEKEND_PART3_FROM:weekend_part3_from" "WEEKEND_CUTS:weekend_cuts"; do
+  var="${pair%%:*}"; key="${pair##*:}"
+  if bashio::config.has_value "${key}"; then
+    export "${var}=$(bashio::config "${key}")"
+  fi
+done
 export PART2_SWITCH="$(bashio::config 'part2_switch')"
 export MORNING_FEED="$(bashio::config 'morning_feed')"
 export MORNING_FILTER="$(bashio::config 'morning_filter')"

@@ -17,6 +17,9 @@
   that add a unique "?s=<value>" to the URL are locked per value for hours
   (so a player that keeps retrying the same URL is never restarted), while a
   new value starts a fresh playback. Without "s" the old 180 second lock applies.
+- Cuts: CUTS ("17:30-17:35,18:00-18:10") are windows that are never sent (news), in
+  every part. A weekend profile (WEEKEND_*) replaces start, duration, parts and cuts on
+  Saturday and Sunday.
 - Old recordings are deleted after KEEP_HOURS hours.
 """
 import bisect
@@ -44,6 +47,21 @@ PART3_FROM = os.environ.get("PART3_FROM", "")
 if PART3_FROM in ("null", "None"):
     PART3_FROM = ""
 PART2_SWITCH = os.environ.get("PART2_SWITCH", "")
+CUTS = os.environ.get("CUTS", "")
+# Optional weekend profile (Saturday/Sunday). Empty values fall back to the weekday ones.
+WE = {
+    "start": os.environ.get("WEEKEND_START_TIME", ""),
+    "duration": os.environ.get("WEEKEND_DURATION_MIN", ""),
+    "part1": os.environ.get("WEEKEND_PART1_TO", ""),
+    "part2": os.environ.get("WEEKEND_PART2_TO", ""),
+    "part3": os.environ.get("WEEKEND_PART3_FROM", ""),
+    "cuts": os.environ.get("WEEKEND_CUTS", ""),
+}
+for _k, _v in WE.items():
+    if _v in ("null", "None"):
+        WE[_k] = ""
+if CUTS in ("null", "None"):
+    CUTS = ""
 REC_DIR = os.environ.get("REC_DIR", "/media/kestrel")
 PORT = int(os.environ.get("PORT", "8765"))
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
@@ -78,9 +96,38 @@ def at(day, hms):
     return datetime(day.year, day.month, day.day, hh, mm, ss, tzinfo=TZ)
 
 
+def profile(day):
+    """Settings that apply to the recording of `day` (weekend profile on Sat/Sun)."""
+    p = {"start": START_TIME, "duration": DURATION_MIN, "part1": PART1_TO, "part2": PART2_TO,
+         "part3": PART3_FROM, "cuts": CUTS}
+    if day.weekday() >= 5 and WE["start"]:
+        p["start"] = WE["start"]
+        if WE["duration"]:
+            p["duration"] = int(WE["duration"])
+        # the whole set of parts is replaced, an empty weekend value does not inherit
+        p["part1"], p["part2"], p["part3"], p["cuts"] = WE["part1"], WE["part2"], WE["part3"], WE["cuts"]
+    return p
+
+
+def parse_cuts(day, text):
+    """'17:30-17:35, 18:00-18:10' -> sorted list of (start_ts, end_ts).
+    Wall clock of the recording, NOT shifted by DELAY (the news bulletins sit at the
+    nominal full hour, the delay only matters for the part boundaries)."""
+    out = []
+    for item in re.split(r"[,;]", text or ""):
+        m = re.fullmatch(r"\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*-\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*", item)
+        if m:
+            a = at(day, m.group(1)).timestamp()
+            b = at(day, m.group(2)).timestamp()
+            if b > a:
+                out.append((a, b))
+    return sorted(out)
+
+
 def window_for(day):
-    start = at(day, START_TIME)
-    return start, start + timedelta(minutes=DURATION_MIN)
+    p = profile(day)
+    start = at(day, p["start"])
+    return start, start + timedelta(minutes=p["duration"])
 
 
 def file_for(day):
@@ -329,6 +376,23 @@ class Handler(BaseHTTPRequestHandler):
             if idle > 120:
                 return pos, False
 
+    def copy_cut(self, f, target, pos, from_ts, stop_ts, cuts, keep_going=None):
+        """Like copy_range, but leaves out the cut windows (news) lying between
+        `from_ts` (wall clock of byte `pos`, 0 = start of the recording) and `stop_ts`."""
+        todo = [c for c in cuts if c[1] > from_ts and (stop_ts is None or c[0] < stop_ts)]
+        cur_from = from_ts
+        for a, b in todo:
+            if a > cur_from:
+                pos, done = self.copy_range(f, target, pos, a, keep_going=keep_going)
+                if not done:
+                    return pos, False
+            off = wait_offset(target, b, WAIT_FOR_PART3_SECONDS)
+            if off is None:
+                return pos, False
+            pos = off
+            cur_from = max(cur_from, b)
+        return self.copy_range(f, target, pos, stop_ts, keep_going=keep_going)
+
     def play(self, head, raw=False):
         target = latest_file()
         if not target:
@@ -351,13 +415,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.copy_range(f, target, 0)
                     return
                 day = rec_day(target)
-                p1 = at(day, PART1_TO).timestamp() + DELAY if PART1_TO else None
-                p2 = at(day, PART2_TO).timestamp() + DELAY if PART2_TO else None
-                p3 = at(day, PART3_FROM).timestamp() + DELAY if PART3_FROM else None
+                prof = profile(day)
+                cuts = parse_cuts(day, prof["cuts"])
+                p1 = at(day, prof["part1"]).timestamp() + DELAY if prof["part1"] else None
+                p2 = at(day, prof["part2"]).timestamp() + DELAY if prof["part2"] else None
+                p3 = at(day, prof["part3"]).timestamp() + DELAY if prof["part3"] else None
                 if p1 is None:
-                    self.copy_range(f, target, 0)
+                    self.copy_cut(f, target, 0, 0, None, cuts)
                     return
-                pos, done = self.copy_range(f, target, 0, p1)
+                pos, done = self.copy_cut(f, target, 0, 0, p1, cuts)
                 if done:
                     proceed = True
                     if p2 is not None and part2_wanted():
@@ -366,10 +432,10 @@ class Handler(BaseHTTPRequestHandler):
                         # any other end (stalled recording) just ends the stream
                         proceed = done2 or not part2_wanted()
                     if proceed and p2 is not None and p3 is not None:
-                        log("continuing with the program from " + PART3_FROM)
+                        log("continuing with the program from " + prof["part3"])
                         off = wait_offset(target, p3, WAIT_FOR_PART3_SECONDS)
                         if off is not None:
-                            self.copy_range(f, target, off)
+                            self.copy_cut(f, target, off, p3, None, cuts)
                 finished[key] = time.time()
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -377,7 +443,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     os.makedirs(REC_DIR, exist_ok=True)
-    log(f"start: {START_TIME} for {DURATION_MIN} min, parts to {PART1_TO}/{PART2_TO}, part 3 from {PART3_FROM or '-'}, delay {DELAY}s")
+    log(f"start: {START_TIME} for {DURATION_MIN} min, parts to {PART1_TO}/{PART2_TO}, part 3 from {PART3_FROM or '-'}, cuts {CUTS or '-'}, delay {DELAY}s")
+    if WE["start"]:
+        log(f"weekend: {WE['start']} for {WE['duration'] or DURATION_MIN} min, parts to {WE['part1']}/{WE['part2']}, part 3 from {WE['part3'] or '-'}, cuts {WE['cuts'] or '-'}")
     threading.Thread(target=scheduler, daemon=True).start()
     last = latest_file()
     if last and not is_active(last) and time.time() - os.path.getmtime(last) > 300:
