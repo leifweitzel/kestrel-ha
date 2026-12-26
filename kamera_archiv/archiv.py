@@ -7,11 +7,12 @@ import os
 import re
 import secrets
 import shutil
-import socket
+import signal
 import subprocess
 import threading
 import time
 import urllib.request
+import wave
 from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,6 +35,8 @@ VORLAUF, NACHLAUF, MAX_CLIP = 5, 15, 600
 SEGMENT = 4
 MIN_FREI = 20 * 1024**3
 RATE = 16000
+MODELL = os.environ.get("ARCHIV_MODELL", "/app/modell.bin")
+BEDARF = 600
 
 
 def log(*teile):
@@ -191,16 +194,23 @@ class Aufnahme:
             teil.rename(ordner / f"{name}.mp4")
             dauer = starts[segmente.index(wahl[-1]) + 1] - wahl[0][0]
             speichere(ordner / f"{name}.json", {"start": start.isoformat(), "dauer": round(dauer), "ton": self.ton,
-                                                "status": "wartet" if self.ton and OPT.get("whisper") else "ohne", "text": []})
+                                                "status": "wartet" if self.ton and OPT["mitschrift"] else "ohne", "text": []})
             log(f"Clip {start:%H:%M:%S}, {dauer:.0f} s")
             self.neu.set()
         except Exception as fehler:
             log("Clip fehlgeschlagen:", fehler)
             teil.unlink(missing_ok=True)
 
+    def ende(self, *_):
+        """Beim Stoppen der App den laufenden Clip noch sichern."""
+        self.schluss = True
+        self.an = False
+        if self.prozess and self.prozess.poll() is None:
+            self.prozess.terminate()
+
     def start(self):
         threading.Thread(target=self.waechter, daemon=True).start()
-        while True:
+        while not self.schluss:
             if not self.an:
                 self.zustand = "aus"
                 time.sleep(1)
@@ -218,13 +228,14 @@ class Aufnahme:
                 time.sleep(min(60, 3 * self.fehler))
 
     an = False
+    schluss = False
     letztes_bild = 0
 
     def waechter(self):
         gemeldet = None
-        while True:
+        while not self.schluss:
             soll = self.soll()
-            if soll is not None and soll != self.an:
+            if soll is not None and soll != self.an and not self.schluss:
                 self.an = soll
                 log("Aufnahme eingeschaltet" if soll else "Aufnahme ausgeschaltet")
                 if soll:
@@ -238,7 +249,7 @@ class Aufnahme:
             if bild != gemeldet:
                 try:
                     ha("states/sensor.kamera_archiv", {"state": self.zustand, "attributes": {
-                        "friendly_name": "Kamera-Archiv", "icon": "mdi:cctv", "ton": self.ton}})
+                        "friendly_name": "Kamera-Archiv", "arbeitsspeicher_frei_mb": speicher_frei(), "icon": "mdi:cctv", "ton": self.ton}})
                     gemeldet = bild
                 except Exception:
                     pass
@@ -292,7 +303,7 @@ def aufraeumen():
 # ---------- Mitschrift ----------
 
 def sprechstellen(pcm):
-    """Laute Abschnitte (Start, Ende in Samples), hoechstens 25 s lang; Stille geht nicht an die Erkennung."""
+    """Laute Abschnitte (Start, Ende in Samples), hoechstens 14 s lang; Stille geht nicht an die Erkennung."""
     fenster = RATE // 50
     n = len(pcm) // fenster
     if not n:
@@ -302,7 +313,7 @@ def sprechstellen(pcm):
     laut = np.flatnonzero(pegel > schwelle)
     stellen = []
     for i in laut:
-        if stellen and i - stellen[-1][1] < 40 and i - stellen[-1][0] < 1250:
+        if stellen and i - stellen[-1][1] < 40 and i - stellen[-1][0] < 670:
             stellen[-1][1] = i
         else:
             stellen.append([i, i])
@@ -310,60 +321,77 @@ def sprechstellen(pcm):
     return [(max(0, a - rand) * fenster, min(n, b + rand) * fenster) for a, b in stellen if b - a >= 10]
 
 
-def wyoming(strom, art, daten=None, nutzlast=b""):
-    kopf = {"type": art, "data": daten or {}}
-    if nutzlast:
-        kopf["payload_length"] = len(nutzlast)
-    strom.write(json.dumps(kopf).encode() + b"\n" + nutzlast)
+def speicher_frei():
+    """Verfuegbarer Arbeitsspeicher des ganzen Geraets in MB."""
+    return int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 1024
 
 
-def erkenne(pcm):
-    host, port = OPT["whisper"].rsplit(":", 1)
-    with socket.create_connection((host, int(port)), timeout=180) as leitung, leitung.makefile("rwb") as strom:
-        form = {"rate": RATE, "width": 2, "channels": 1}
-        wyoming(strom, "transcribe", {"language": OPT["sprache"]})
-        wyoming(strom, "audio-start", form)
-        for i in range(0, len(pcm), RATE):
-            wyoming(strom, "audio-chunk", form, pcm[i:i + RATE].tobytes())
-        wyoming(strom, "audio-stop")
-        strom.flush()
-        while True:
-            zeile = strom.readline()
-            if not zeile:
-                raise ConnectionError("Whisper hat die Verbindung beendet")
-            kopf = json.loads(zeile)
-            daten = kopf.get("data") or {}
-            if kopf.get("data_length"):
-                daten.update(json.loads(strom.read(kopf["data_length"])))
-            if kopf.get("payload_length"):
-                strom.read(kopf["payload_length"])
-            if kopf["type"] == "transcript":
-                return daten.get("text", "").strip()
+def erkenne(stuecke):
+    """Alle Stuecke eines Clips in einem Lauf. Bei Speichermangel stirbt dieser Prozess vor allen anderen."""
+    ordner = DATA / "mitschrift"
+    shutil.rmtree(ordner, ignore_errors=True)
+    ordner.mkdir()
+    try:
+        dateien = []
+        for i, pcm in enumerate(stuecke):
+            datei = ordner / f"{i:04d}.wav"
+            with wave.open(str(datei), "wb") as ton:
+                ton.setnchannels(1)
+                ton.setsampwidth(2)
+                ton.setframerate(RATE)
+                ton.writeframes(pcm.tobytes())
+            dateien.append(str(datei))
+        # -ac 768 rechnet nur 15 s Fenster statt 30 s, darum sind die Stuecke hoechstens 14 s lang
+        subprocess.run(["sh", "-c", 'echo 1000 > /proc/self/oom_score_adj; exec nice -n 19 "$@"', "sh", "whisper-cli",
+                        "-m", MODELL, "-l", OPT["sprache"], "-t", "2", "-bs", "1", "-bo", "1", "-ac", "768", "-np", "-nt", "-otxt", *dateien],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=300 + 60 * len(stuecke))
+        return [sauber(Path(d + ".txt").read_text(errors="replace")) for d in dateien]
+    finally:
+        shutil.rmtree(ordner, ignore_errors=True)
+
+
+def sauber(text):
+    """Geraeuschangaben und die typischen Erfindungen von Whisper bei Musik und Rauschen weglassen."""
+    text = re.sub(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|♪", " ", text)
+    text = " ".join(text.split())
+    return "" if re.search(r"Untertitel|Amara\.org|Copyright WDR|^Vielen Dank( fürs Zuschauen)?\.?$", text) or not re.search(r"\w", text) else text
 
 
 def mitschrift(neu):
-    if not OPT.get("whisper"):
+    if not OPT["mitschrift"]:
         return
+    gemeldet = False
     while True:
         for meta in alle_clips():
             try:
                 daten = json.loads(meta.read_text())
                 if daten["status"] != "wartet":
                     continue
+                if (frei := speicher_frei()) < BEDARF:
+                    if not gemeldet:
+                        log(f"Mitschrift wartet auf freien Speicher ({frei} MB frei, {BEDARF} MB noetig)")
+                    gemeldet = True
+                    break
+                gemeldet, beginn = False, time.time()
                 roh = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(meta.with_suffix(".mp4")),
                                       "-vn", "-ac", "1", "-ar", str(RATE), "-f", "s16le", "pipe:1"],
                                      stdout=subprocess.PIPE, check=True, timeout=300).stdout
                 pcm = np.frombuffer(roh, np.int16)
-                text = [[round(a / RATE), t] for a, b in sprechstellen(pcm) if (t := erkenne(pcm[a:b]))]
+                stellen = sprechstellen(pcm)
+                texte = erkenne([pcm[a:b] for a, b in stellen]) if stellen else []
+                text = [[round(a / RATE), t] for (a, _), t in zip(stellen, texte) if t]
                 if meta.exists():
                     speichere(meta, {**daten, "status": "fertig", "text": text})
+                log(f"Mitschrift {meta.stem}: {len(stellen)} Stellen in {time.time() - beginn:.0f} s")
             except FileNotFoundError:
                 continue
-            except OSError as fehler:
-                # Whisper nicht erreichbar: spaeter noch einmal
-                log("Mitschrift wartet:", fehler)
-                time.sleep(60)
-                break
+            except subprocess.CalledProcessError as fehler:
+                if fehler.returncode in (137, -9):
+                    log("Mitschrift wegen Speichermangel abgebrochen, spaeter neuer Versuch")
+                    time.sleep(600)
+                    break
+                log("Mitschrift fehlgeschlagen:", meta.stem, fehler.returncode)
+                speichere(meta, {**daten, "status": "fehler"})
             except Exception as fehler:
                 log("Mitschrift fehlgeschlagen:", meta.stem, fehler)
                 if meta.exists():
@@ -552,10 +580,17 @@ class Seite(BaseHTTPRequestHandler):
 
 
 def main():
+    try:
+        # Bei Speichermangel soll es diese App treffen, nicht Musik oder Automationen
+        Path("/proc/self/oom_score_adj").write_text("900")
+    except OSError as fehler:
+        log("OOM-Vorrang nicht gesetzt:", fehler)
+    log(f"Freier Arbeitsspeicher: {speicher_frei()} MB")
     PUFFER.mkdir(parents=True, exist_ok=True)
     CLIPS.mkdir(parents=True, exist_ok=True)
     aufnahme = Aufnahme()
     Seite.aufnahme = aufnahme
+    signal.signal(signal.SIGTERM, aufnahme.ende)
     threading.Thread(target=aufraeumen, daemon=True).start()
     threading.Thread(target=mitschrift, args=(aufnahme.neu,), daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Seite)

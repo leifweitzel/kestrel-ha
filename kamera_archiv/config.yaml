@@ -1,5 +1,5 @@
 name: Kamera-Archiv
-version: "0.1.0"
+version: "0.2.0"
 slug: kamera_archiv
 description: Speichert Clips bei Bewegung und schreibt den Ton lokal mit.
 arch:
@@ -7,7 +7,6 @@ arch:
   - amd64
 startup: application
 boot: auto
-init: false
 audio: true
 tmpfs: true
 homeassistant_api: true
@@ -15,6 +14,7 @@ homeassistant_api: true
 backup_exclude:
   - "*/clips"
   - "*/clips/*"
+  - "*/mitschrift"
 ports:
   8766/tcp: 8766
 ports_description:
@@ -23,14 +23,14 @@ options:
   stream: ""
   schalter: ""
   tage: 14
-  whisper: ""
+  mitschrift: true
   sprache: "de"
   empfindlichkeit: 3
 schema:
   stream: str
   schalter: str
   tage: int(1,90)
-  whisper: str?
+  mitschrift: bool
   sprache: str
   empfindlichkeit: int(1,5)
   passwort: password?
