@@ -106,7 +106,7 @@ class Aufnahme:
         video = json.loads(os.environ.get("ARCHIV_VIDEO", "null")) or [
             "-rtsp_transport", "tcp", "-timeout", "10000000", "-use_wallclock_as_timestamps", "1", "-i", OPT["stream"]]
         audio = json.loads(os.environ.get("ARCHIV_AUDIO", "null")) or [
-            "-thread_queue_size", "1024", "-use_wallclock_as_timestamps", "1", "-f", "pulse", "-i", "default"]
+            "-use_wallclock_as_timestamps", "1", "-f", "pulse", "-i", "default"]
         befehl = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", *video]
         if self.ton:
             befehl += [*audio]
@@ -155,6 +155,11 @@ class Aufnahme:
                 self.schneide(e["von"] - (0 if e.get("folge") else VORLAUF), bis, e["von"])
                 self.ereignis = {"von": jetzt, "letzte": e["letzte"], "folge": True} if weiter else None
                 self.zustand = "nimmt auf" if weiter else "bereit"
+            if not self.ton and self.ereignis is None and jetzt - beginn > 300:
+                log("Versuche wieder mit Ton")
+                self.ton, self.fehler = True, 0
+                self.prozess.terminate()
+                break
             if self.ereignis is None and jetzt - letzte_pflege > SEGMENT:
                 letzte_pflege = jetzt
                 for start, p in self.segmente():

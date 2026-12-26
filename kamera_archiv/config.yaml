@@ -1,5 +1,5 @@
 name: Kamera-Archiv
-version: "0.2.0"
+version: "0.2.1"
 slug: kamera_archiv
 description: Speichert Clips bei Bewegung und schreibt den Ton lokal mit.
 arch:
