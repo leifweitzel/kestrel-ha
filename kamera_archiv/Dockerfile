@@ -1,5 +1,5 @@
-# edge, weil whisper.cpp nur dort als Paket liegt; selbst bauen braucht zu viel Speicher
-FROM alpine:edge
+# ab 3.24 gibt es whisper.cpp als fertiges Paket
+FROM alpine:3.25
 
 RUN apk add --no-cache python3 py3-numpy tzdata ffmpeg whisper.cpp
 

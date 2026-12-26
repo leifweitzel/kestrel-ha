@@ -37,7 +37,8 @@ MIN_FREI = 20 * 1024**3
 RATE = 16000
 MODELL = os.environ.get("ARCHIV_MODELL", "/app/modell.bin")
 BEDARF = 600
-WARM, HEISS = 75, 80
+# Grad: ab WARM keine neue Mitschrift, ab PAUSE anhalten, bis WEITER abgekuehlt ist, ab HEISS abbrechen
+WARM, WEITER, PAUSE, HEISS = 75, 74, 78, 82
 
 
 def log(*teile):
@@ -247,9 +248,7 @@ class Aufnahme:
                 if soll:
                     self.fehler, self.ton = 0, True
                 else:
-                    brich_mitschrift_ab()
-            if temperatur() >= HEISS:
-                brich_mitschrift_ab()
+                    brich_mitschrift_ab("ausgeschaltet")
             if not self.an and self.prozess and self.prozess.poll() is None:
                 self.prozess.terminate()
             elif self.an and self.prozess and self.prozess.poll() is None and time.time() - self.letztes_bild > 45:
@@ -345,11 +344,32 @@ def temperatur():
 
 
 rechnet = None
+abbruch = ""
 
 
-def brich_mitschrift_ab():
+def brich_mitschrift_ab(grund):
+    global abbruch
     if rechnet and rechnet.poll() is None:
+        abbruch = grund
         rechnet.kill()
+
+
+def kuehle():
+    """Haelt die Mitschrift bei Hitze an und laesst sie abgekuehlt weiterrechnen, ohne Fortschritt zu verlieren."""
+    angehalten = None
+    while True:
+        prozess = rechnet
+        if prozess and prozess.poll() is None:
+            grad = temperatur()
+            if grad >= HEISS:
+                brich_mitschrift_ab(f"{grad:.0f} Grad")
+            elif grad >= PAUSE and angehalten is not prozess:
+                prozess.send_signal(signal.SIGSTOP)
+                angehalten = prozess
+            elif grad <= WEITER and angehalten is prozess:
+                prozess.send_signal(signal.SIGCONT)
+                angehalten = None
+        time.sleep(0.5)
 
 
 def erkenne(stuecke):
@@ -368,12 +388,13 @@ def erkenne(stuecke):
                 ton.writeframes(pcm.tobytes())
             dateien.append(str(datei))
         # -ac 768 rechnet nur 15 s Fenster statt 30 s, darum sind die Stuecke hoechstens 14 s lang
-        global rechnet
+        global rechnet, abbruch
+        abbruch = ""
         rechnet = subprocess.Popen(["sh", "-c", 'echo 1000 > /proc/self/oom_score_adj; exec nice -n 19 "$@"', "sh", "whisper-cli",
-                        "-m", MODELL, "-l", OPT["sprache"], "-t", "2", "-bs", "1", "-bo", "1", "-ac", "768", "-np", "-nt", "-otxt", *dateien],
+                        "-m", MODELL, "-l", OPT["sprache"], "-t", "1", "-bs", "1", "-bo", "1", "-ac", "768", "-np", "-nt", "-otxt", *dateien],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            ergebnis = rechnet.wait(timeout=300 + 60 * len(stuecke))
+            ergebnis = rechnet.wait(timeout=1800 + 600 * len(stuecke))
         except subprocess.TimeoutExpired:
             rechnet.kill()
             rechnet.wait()
@@ -423,7 +444,7 @@ def mitschrift(neu):
                 continue
             except subprocess.CalledProcessError as fehler:
                 if fehler.returncode in (137, -9):
-                    log("Mitschrift abgebrochen (Hitze, Speichermangel oder ausgeschaltet), neuer Versuch in 10 Minuten")
+                    log(f"Mitschrift abgebrochen ({abbruch or 'Speichermangel'}), neuer Versuch in 10 Minuten")
                     time.sleep(600)
                     break
                 log("Mitschrift fehlgeschlagen:", meta.stem, fehler.returncode)
@@ -628,6 +649,7 @@ def main():
     Seite.aufnahme = aufnahme
     signal.signal(signal.SIGTERM, aufnahme.ende)
     threading.Thread(target=aufraeumen, daemon=True).start()
+    threading.Thread(target=kuehle, daemon=True).start()
     threading.Thread(target=mitschrift, args=(aufnahme.neu,), daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Seite)
     threading.Thread(target=server.serve_forever, daemon=True).start()
