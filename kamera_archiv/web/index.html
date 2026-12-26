@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Kamera-Archiv</title>
+<link rel="stylesheet" href="/seite.css">
+<script src="/seite.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Kamera-Archiv</h1>
+  <p id="zustand" role="status"></p>
+</header>
+<form id="anmeldung" hidden>
+  <label for="passwort">Passwort</label>
+  <input id="passwort" type="password" autocomplete="current-password" required>
+  <button>Anmelden</button>
+  <p id="hinweis" role="alert"></p>
+</form>
+<main id="archiv" hidden>
+  <div id="leiste">
+    <select id="tag" aria-label="Tag"></select>
+    <input id="suche" type="search" placeholder="Im Gesagten suchen" aria-label="Im Gesagten suchen">
+  </div>
+  <p id="leer" hidden></p>
+  <ul id="liste"></ul>
+</main>
+</body>
+</html>

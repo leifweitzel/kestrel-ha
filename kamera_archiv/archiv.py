@@ -1,0 +1,572 @@
+"""Kamera-Archiv: Clips bei Bewegung, lokal mitgeschrieben, abrufbar nur im Heimnetz mit Passwort."""
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import urllib.request
+from datetime import datetime, timedelta
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import numpy as np
+
+DATA = Path(os.environ.get("ARCHIV_DATA", "/data"))
+PUFFER = Path(os.environ.get("ARCHIV_PUFFER", "/tmp/puffer"))
+WEB = Path(__file__).parent / "web"
+HA_API = os.environ.get("HA_API", "http://supervisor/core/api")
+TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
+PORT = int(os.environ.get("ARCHIV_PORT", "8766"))
+CLIPS = DATA / "clips"
+OPT = json.loads((DATA / "options.json").read_text())
+
+BREITE, HOEHE, BILDER = 160, 90, 4
+VORLAUF, NACHLAUF, MAX_CLIP = 5, 15, 600
+SEGMENT = 4
+MIN_FREI = 20 * 1024**3
+RATE = 16000
+
+
+def log(*teile):
+    print(datetime.now().strftime("%H:%M:%S"), *teile, flush=True)
+
+
+# ---------- Home Assistant ----------
+
+def ha(pfad, daten=None):
+    anfrage = urllib.request.Request(
+        f"{HA_API}/{pfad}",
+        data=None if daten is None else json.dumps(daten).encode(),
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(anfrage, timeout=5) as antwort:
+        return json.load(antwort)
+
+
+# ---------- Bewegung ----------
+
+class Bewegung:
+    """Vergleicht jedes Bild mit einem langsam nachgefuehrten Hintergrund."""
+
+    def __init__(self, empfindlichkeit):
+        self.anteil = {1: 0.03, 2: 0.015, 3: 0.007, 4: 0.004, 5: 0.002}[empfindlichkeit]
+        self.hintergrund = None
+        self.treffer = []
+
+    def pruefe(self, bild):
+        bild = bild.astype(np.float32)
+        if self.hintergrund is None:
+            self.hintergrund = bild
+            return False
+        # gleichmaessige Helligkeitsaenderung (Wolke, Kameraautomatik) zaehlt nicht
+        versatz = np.median(bild - self.hintergrund)
+        anteil = float((np.abs(bild - self.hintergrund - versatz) > 20).mean())
+        if anteil > 0.5:
+            # Licht an/aus: neuer Hintergrund statt Alarm
+            self.hintergrund = bild
+            self.treffer = []
+            return False
+        self.hintergrund += 0.05 * (bild - self.hintergrund)
+        self.treffer = (self.treffer + [anteil >= self.anteil])[-3:]
+        return sum(self.treffer) >= 2
+
+
+# ---------- Aufnahme ----------
+
+class Aufnahme:
+    def __init__(self):
+        self.zustand = "aus"
+        self.ton = True
+        self.prozess = None
+        self.ereignis = None
+        self.neu = threading.Event()
+        self.fehler = 0
+
+    def soll(self):
+        """Schalter in HA. Unbekannt heisst: nichts Neues starten, Laufendes weiterlaufen lassen."""
+        try:
+            wert = ha(f"states/{OPT['schalter']}")["state"]
+            return {"on": True, "off": False}.get(wert)
+        except Exception:
+            return None
+
+    def befehl(self):
+        video = json.loads(os.environ.get("ARCHIV_VIDEO", "null")) or [
+            "-rtsp_transport", "tcp", "-timeout", "10000000", "-use_wallclock_as_timestamps", "1", "-i", OPT["stream"]]
+        audio = json.loads(os.environ.get("ARCHIV_AUDIO", "null")) or [
+            "-thread_queue_size", "1024", "-use_wallclock_as_timestamps", "1", "-f", "pulse", "-i", "default"]
+        befehl = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", *video]
+        if self.ton:
+            befehl += [*audio]
+        befehl += ["-map", "0:v", "-c:v", "copy"]
+        if self.ton:
+            befehl += ["-map", "1:a", "-c:a", "aac", "-b:a", "64k", "-ac", "1", "-af", "aresample=async=1000"]
+        befehl += ["-f", "segment", "-segment_time", str(SEGMENT), "-segment_format", "mpegts", "-strftime", "1",
+                   str(PUFFER / "%Y%m%d-%H%M%S.ts"),
+                   "-map", "0:v", "-vf", f"fps={BILDER},scale={BREITE}:{HOEHE}:flags=area,format=gray",
+                   "-f", "rawvideo", "pipe:1"]
+        return befehl
+
+    def segmente(self):
+        return [(datetime.strptime(p.stem, "%Y%m%d-%H%M%S").timestamp(), p) for p in sorted(PUFFER.glob("*.ts"))]
+
+    def lauf(self):
+        """Ein ffmpeg-Durchgang: Bilder pruefen, Puffer pflegen, Ereignisse schneiden."""
+        for p in PUFFER.glob("*.ts"):
+            p.unlink()
+        self.prozess = subprocess.Popen(self.befehl(), stdout=subprocess.PIPE)
+        beginn = self.letztes_bild = time.time()
+        bewegung = Bewegung(OPT["empfindlichkeit"])
+        groesse = BREITE * HOEHE
+        letzte_pflege = 0
+        while True:
+            roh = self.prozess.stdout.read(groesse)
+            if len(roh) < groesse:
+                break
+            jetzt = self.letztes_bild = time.time()
+            if self.zustand not in ("bereit", "nimmt auf"):
+                self.zustand = "bereit"
+                log("Kamera laeuft", "mit Ton" if self.ton else "OHNE Ton")
+            if jetzt - beginn > 60:
+                self.fehler = 0
+            # die ersten Sekunden regelt die Kamera die Belichtung ein
+            if bewegung.pruefe(np.frombuffer(roh, np.uint8).reshape(HOEHE, BREITE)) and jetzt - beginn > 3:
+                if self.ereignis is None:
+                    self.ereignis = {"von": jetzt, "letzte": jetzt}
+                    self.zustand = "nimmt auf"
+                    log("Bewegung")
+                self.ereignis["letzte"] = jetzt
+            e = self.ereignis
+            if e and (jetzt - e["letzte"] > NACHLAUF + SEGMENT + 1 or jetzt - e["von"] > MAX_CLIP):
+                weiter = jetzt - e["letzte"] <= NACHLAUF
+                bis = jetzt if weiter else e["letzte"] + NACHLAUF
+                self.schneide(e["von"] - (0 if e.get("folge") else VORLAUF), bis, e["von"])
+                self.ereignis = {"von": jetzt, "letzte": e["letzte"], "folge": True} if weiter else None
+                self.zustand = "nimmt auf" if weiter else "bereit"
+            if self.ereignis is None and jetzt - letzte_pflege > SEGMENT:
+                letzte_pflege = jetzt
+                for start, p in self.segmente():
+                    if start < jetzt - VORLAUF - 3 * SEGMENT:
+                        p.unlink()
+        self.prozess.wait()
+        # Abbruch oder Ausschalten: Begonnenes noch sichern
+        if self.ereignis:
+            e, self.ereignis = self.ereignis, None
+            self.schneide(e["von"] - VORLAUF, time.time(), e["von"], alles=True)
+
+    def schneide(self, von, bis, bewegung, alles=False):
+        segmente = self.segmente()
+        fertig = segmente if alles else segmente[:-1]
+        starts = [s for s, _ in segmente] + [time.time()]
+        wahl = [(s, p) for i, (s, p) in enumerate(fertig) if starts[i + 1] > von and s < bis]
+        if not wahl:
+            return
+        start = datetime.fromtimestamp(wahl[0][0])
+        ordner = CLIPS / start.strftime("%Y-%m-%d")
+        ordner.mkdir(parents=True, exist_ok=True)
+        name = start.strftime("%H%M%S")
+        while (ordner / f"{name}.json").exists():
+            name = f"{int(name) + 1:06d}"
+        teil = ordner / f"{name}.part"
+        try:
+            subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                            "-i", "concat:" + "|".join(str(p) for _, p in wahl),
+                            "-c", "copy", "-movflags", "+faststart", "-f", "mp4", str(teil)], check=True, timeout=120)
+            stelle = max(0, bewegung - wahl[0][0])
+            for sekunde in (stelle, 0):
+                subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-ss", f"{sekunde:.1f}",
+                                "-i", str(teil), "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5",
+                                str(ordner / f"{name}.jpg")], timeout=60)
+                if (ordner / f"{name}.jpg").exists():
+                    break
+            teil.rename(ordner / f"{name}.mp4")
+            dauer = starts[segmente.index(wahl[-1]) + 1] - wahl[0][0]
+            speichere(ordner / f"{name}.json", {"start": start.isoformat(), "dauer": round(dauer), "ton": self.ton,
+                                                "status": "wartet" if self.ton and OPT.get("whisper") else "ohne", "text": []})
+            log(f"Clip {start:%H:%M:%S}, {dauer:.0f} s")
+            self.neu.set()
+        except Exception as fehler:
+            log("Clip fehlgeschlagen:", fehler)
+            teil.unlink(missing_ok=True)
+
+    def start(self):
+        threading.Thread(target=self.waechter, daemon=True).start()
+        while True:
+            if not self.an:
+                self.zustand = "aus"
+                time.sleep(1)
+                continue
+            self.zustand = "verbindet"
+            self.lauf()
+            if self.an:
+                self.zustand = "gestoert"
+                self.fehler += 1
+                if self.fehler == 4 and self.ton:
+                    self.ton = False
+                    log("Mikrofon oder Kamera macht Probleme, versuche es ohne Ton")
+                elif self.fehler > 4 and self.fehler % 10 == 0:
+                    self.ton = True
+                time.sleep(min(60, 3 * self.fehler))
+
+    an = False
+    letztes_bild = 0
+
+    def waechter(self):
+        gemeldet = None
+        while True:
+            soll = self.soll()
+            if soll is not None and soll != self.an:
+                self.an = soll
+                log("Aufnahme eingeschaltet" if soll else "Aufnahme ausgeschaltet")
+                if soll:
+                    self.fehler, self.ton = 0, True
+            if not self.an and self.prozess and self.prozess.poll() is None:
+                self.prozess.terminate()
+            elif self.an and self.prozess and self.prozess.poll() is None and time.time() - self.letztes_bild > 45:
+                log("Seit 45 s kein Bild, starte neu")
+                self.prozess.kill()
+            bild = (self.zustand, self.ton, int(time.time() / 60))
+            if bild != gemeldet:
+                try:
+                    ha("states/sensor.kamera_archiv", {"state": self.zustand, "attributes": {
+                        "friendly_name": "Kamera-Archiv", "icon": "mdi:cctv", "ton": self.ton}})
+                    gemeldet = bild
+                except Exception:
+                    pass
+            time.sleep(2)
+
+
+# ---------- Ablage ----------
+
+def speichere(pfad, daten):
+    teil = pfad.with_suffix(".tmp")
+    teil.write_text(json.dumps(daten, ensure_ascii=False))
+    teil.rename(pfad)
+
+
+def alle_clips():
+    """Alle Metadateien; ein Tagesordner darf waehrenddessen verschwinden."""
+    gefunden = []
+    for ordner in list(CLIPS.iterdir()):
+        try:
+            gefunden += [p for p in ordner.iterdir() if p.suffix == ".json"]
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return sorted(gefunden)
+
+
+def loesche(meta):
+    for endung in (".mp4", ".jpg", ".json"):
+        meta.with_suffix(endung).unlink(missing_ok=True)
+    try:
+        meta.parent.rmdir()
+    except OSError:
+        pass
+
+
+def aufraeumen():
+    while True:
+        try:
+            grenze = (datetime.now() - timedelta(days=OPT["tage"])).isoformat()
+            for meta in alle_clips():
+                if f"{meta.parent.name}T{meta.stem[:2]}:{meta.stem[2:4]}" < grenze or shutil.disk_usage(CLIPS).free < MIN_FREI:
+                    loesche(meta)
+            # Reste abgebrochener Schnitte
+            for rest in [*CLIPS.glob("*/*.part"), *CLIPS.glob("*/*.tmp")]:
+                if time.time() - rest.stat().st_mtime > 3600:
+                    rest.unlink()
+        except Exception as fehler:
+            log("Aufraeumen:", fehler)
+        time.sleep(1800)
+
+
+# ---------- Mitschrift ----------
+
+def sprechstellen(pcm):
+    """Laute Abschnitte (Start, Ende in Samples), hoechstens 25 s lang; Stille geht nicht an die Erkennung."""
+    fenster = RATE // 50
+    n = len(pcm) // fenster
+    if not n:
+        return []
+    pegel = np.sqrt((pcm[:n * fenster].reshape(n, fenster).astype(np.float32) ** 2).mean(axis=1))
+    schwelle = max(150.0, 2.5 * float(np.percentile(pegel, 20)))
+    laut = np.flatnonzero(pegel > schwelle)
+    stellen = []
+    for i in laut:
+        if stellen and i - stellen[-1][1] < 40 and i - stellen[-1][0] < 1250:
+            stellen[-1][1] = i
+        else:
+            stellen.append([i, i])
+    rand = 15
+    return [(max(0, a - rand) * fenster, min(n, b + rand) * fenster) for a, b in stellen if b - a >= 10]
+
+
+def wyoming(strom, art, daten=None, nutzlast=b""):
+    kopf = {"type": art, "data": daten or {}}
+    if nutzlast:
+        kopf["payload_length"] = len(nutzlast)
+    strom.write(json.dumps(kopf).encode() + b"\n" + nutzlast)
+
+
+def erkenne(pcm):
+    host, port = OPT["whisper"].rsplit(":", 1)
+    with socket.create_connection((host, int(port)), timeout=180) as leitung, leitung.makefile("rwb") as strom:
+        form = {"rate": RATE, "width": 2, "channels": 1}
+        wyoming(strom, "transcribe", {"language": OPT["sprache"]})
+        wyoming(strom, "audio-start", form)
+        for i in range(0, len(pcm), RATE):
+            wyoming(strom, "audio-chunk", form, pcm[i:i + RATE].tobytes())
+        wyoming(strom, "audio-stop")
+        strom.flush()
+        while True:
+            zeile = strom.readline()
+            if not zeile:
+                raise ConnectionError("Whisper hat die Verbindung beendet")
+            kopf = json.loads(zeile)
+            daten = kopf.get("data") or {}
+            if kopf.get("data_length"):
+                daten.update(json.loads(strom.read(kopf["data_length"])))
+            if kopf.get("payload_length"):
+                strom.read(kopf["payload_length"])
+            if kopf["type"] == "transcript":
+                return daten.get("text", "").strip()
+
+
+def mitschrift(neu):
+    if not OPT.get("whisper"):
+        return
+    while True:
+        for meta in alle_clips():
+            try:
+                daten = json.loads(meta.read_text())
+                if daten["status"] != "wartet":
+                    continue
+                roh = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(meta.with_suffix(".mp4")),
+                                      "-vn", "-ac", "1", "-ar", str(RATE), "-f", "s16le", "pipe:1"],
+                                     stdout=subprocess.PIPE, check=True, timeout=300).stdout
+                pcm = np.frombuffer(roh, np.int16)
+                text = [[round(a / RATE), t] for a, b in sprechstellen(pcm) if (t := erkenne(pcm[a:b]))]
+                if meta.exists():
+                    speichere(meta, {**daten, "status": "fertig", "text": text})
+            except FileNotFoundError:
+                continue
+            except OSError as fehler:
+                # Whisper nicht erreichbar: spaeter noch einmal
+                log("Mitschrift wartet:", fehler)
+                time.sleep(60)
+                break
+            except Exception as fehler:
+                log("Mitschrift fehlgeschlagen:", meta.stem, fehler)
+                if meta.exists():
+                    speichere(meta, {**daten, "status": "fehler"})
+        neu.wait(60)
+        neu.clear()
+
+
+# ---------- Archiv-Seite ----------
+
+HEIMNETZE = [ipaddress.ip_network(n) for n in os.environ.get("ARCHIV_NETZE", "192.168.0.0/16").split(",")]
+NAME = re.compile(r"^/clip/(\d{4}-\d\d-\d\d)/(\d{6})\.(mp4|jpg)$")
+CLIP = re.compile(r"^/api/clip/(\d{4}-\d\d-\d\d)/(\d{6})$")
+ARTEN = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+         ".mp4": "video/mp4", ".jpg": "image/jpeg"}
+versuche = {}
+
+
+def schluessel():
+    pfad = DATA / "geheim"
+    if not pfad.exists():
+        pfad.touch(mode=0o600)
+        pfad.write_text(secrets.token_hex(32))
+    # neues Passwort meldet alle Geraete ab
+    return hashlib.sha256((pfad.read_text() + OPT.get("passwort", "")).encode()).digest()
+
+
+def ausweis(ablauf):
+    return f"{ablauf}.{hmac.new(schluessel(), str(ablauf).encode(), 'sha256').hexdigest()}"
+
+
+class Seite(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 120
+    aufnahme = None
+
+    def log_message(self, *_):
+        pass
+
+    def antwort(self, code, daten=b"", art="application/json", **kopf):
+        if not isinstance(daten, bytes):
+            daten = json.dumps(daten, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.kopf(art)
+        for name, wert in kopf.items():
+            self.send_header(name.replace("_", "-"), wert)
+        self.send_header("Content-Length", str(len(daten)))
+        self.end_headers()
+        self.wfile.write(daten)
+
+    def kopf(self, art):
+        self.send_header("Content-Type", art)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+
+    def erlaubt(self):
+        """Nur Geraete aus dem Heimnetz, und nur ueber die Adresse selbst (gegen umgebogene Domains)."""
+        ip = ipaddress.ip_address(self.client_address[0])
+        if not any(ip in netz for netz in HEIMNETZE if netz.version == ip.version):
+            return False
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            return host in ("homeassistant.local", "homeassistant", "homeassistant.fritz.box")
+
+    def angemeldet(self):
+        keks = SimpleCookie(self.headers.get("Cookie") or "").get("archiv")
+        if not keks or not OPT.get("passwort"):
+            return False
+        ablauf = keks.value.split(".")[0]
+        return ablauf.isdigit() and int(ablauf) > time.time() and hmac.compare_digest(keks.value, ausweis(ablauf))
+
+    def do_GET(self):
+        self.bearbeite(self.hole)
+
+    def do_POST(self):
+        self.bearbeite(self.anmelden)
+
+    def do_DELETE(self):
+        self.bearbeite(self.entferne)
+
+    def bearbeite(self, tat):
+        try:
+            if not self.erlaubt():
+                self.close_connection = True
+                return self.antwort(403, {"fehler": "Nur im Heimnetz"})
+            tat(urlparse(self.path))
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+
+    def hole(self, url):
+        if url.path in ("/", "/seite.js", "/seite.css"):
+            datei = WEB / {"/": "index.html"}.get(url.path, url.path[1:])
+            return self.antwort(200, datei.read_bytes(), ARTEN[datei.suffix])
+        if url.path == "/api/status":
+            drin = self.angemeldet()
+            return self.antwort(200, {"angemeldet": drin, "passwort": bool(OPT.get("passwort")),
+                                      **({"zustand": self.aufnahme.zustand, "ton": self.aufnahme.ton, "tage": OPT["tage"]} if drin else {})})
+        if not self.angemeldet():
+            return self.antwort(401, {"fehler": "Nicht angemeldet"})
+        if url.path == "/api/clips":
+            frage = parse_qs(url.query)
+            return self.antwort(200, self.liste(frage.get("tag", [""])[0], frage.get("q", [""])[0].strip().lower()))
+        if m := NAME.match(url.path):
+            return self.datei(CLIPS / m[1] / f"{m[2]}.{m[3]}")
+        self.antwort(404, {"fehler": "Nicht gefunden"})
+
+    def liste(self, tag, suche):
+        tage = sorted((p.name for p in CLIPS.iterdir() if p.is_dir()), reverse=True) if CLIPS.exists() else []
+        wahl = tage if suche else [tag] if tag in tage else tage[:1]
+        clips = []
+        for t in wahl:
+            for meta in sorted((CLIPS / t).glob("*.json"), reverse=True):
+                try:
+                    daten = json.loads(meta.read_text())
+                except (OSError, ValueError):
+                    continue
+                if suche and suche not in " ".join(x for _, x in daten["text"]).lower():
+                    continue
+                clips.append({"id": f"{t}/{meta.stem}", **daten})
+                if len(clips) >= 1000:
+                    break
+        return {"tage": tage, "tag": None if suche else (wahl or [None])[0], "clips": clips}
+
+    def datei(self, pfad):
+        try:
+            datei = pfad.open("rb")
+        except FileNotFoundError:
+            return self.antwort(404, {"fehler": "Nicht gefunden"})
+        with datei:
+            groesse = os.fstat(datei.fileno()).st_size
+            von, bis, code = 0, groesse - 1, 200
+            if m := re.match(r"^bytes=(\d*)-(\d*)$", self.headers.get("Range") or ""):
+                if m[1]:
+                    von, bis = int(m[1]), min(int(m[2] or bis), bis)
+                elif m[2]:
+                    von = max(0, groesse - int(m[2]))
+                if von > bis:
+                    return self.antwort(416, Content_Range=f"bytes */{groesse}")
+                code = 206
+            self.send_response(code)
+            self.kopf(ARTEN[pfad.suffix])
+            self.send_header("Accept-Ranges", "bytes")
+            if code == 206:
+                self.send_header("Content-Range", f"bytes {von}-{bis}/{groesse}")
+            self.send_header("Content-Length", str(bis - von + 1))
+            self.end_headers()
+            datei.seek(von)
+            rest = bis - von + 1
+            while rest > 0 and (stueck := datei.read(min(65536, rest))):
+                self.wfile.write(stueck)
+                rest -= len(stueck)
+
+    def anmelden(self, url):
+        laenge = int(self.headers.get("Content-Length") or 0)
+        if url.path != "/api/anmelden" or not 0 <= laenge <= 1000:
+            self.close_connection = True
+            return self.antwort(404, {"fehler": "Nicht gefunden"})
+        koerper = self.rfile.read(laenge)
+        ip, jetzt = self.client_address[0], time.time()
+        frisch = [t for t in versuche.get(ip, []) if jetzt - t < 300]
+        if len(frisch) >= 5:
+            return self.antwort(429, {"fehler": "Zu viele Versuche, bitte 5 Minuten warten"})
+        try:
+            eingabe = str(json.loads(koerper).get("passwort", ""))
+        except (ValueError, AttributeError):
+            eingabe = ""
+        if not OPT.get("passwort") or not hmac.compare_digest(eingabe.encode(), OPT["passwort"].encode()):
+            versuche[ip] = [*frisch, jetzt]
+            return self.antwort(401, {"fehler": "Passwort stimmt nicht"})
+        versuche.pop(ip, None)
+        dauer = 60 * 86400
+        self.antwort(200, {"ok": True}, Set_Cookie=f"archiv={ausweis(int(jetzt) + dauer)}; Max-Age={dauer}; Path=/; HttpOnly; SameSite=Strict")
+
+    def entferne(self, url):
+        if not self.angemeldet():
+            return self.antwort(401, {"fehler": "Nicht angemeldet"})
+        if not (m := CLIP.match(url.path)):
+            return self.antwort(404, {"fehler": "Nicht gefunden"})
+        loesche(CLIPS / m[1] / f"{m[2]}.json")
+        self.antwort(200, {"ok": True})
+
+
+def main():
+    PUFFER.mkdir(parents=True, exist_ok=True)
+    CLIPS.mkdir(parents=True, exist_ok=True)
+    aufnahme = Aufnahme()
+    Seite.aufnahme = aufnahme
+    threading.Thread(target=aufraeumen, daemon=True).start()
+    threading.Thread(target=mitschrift, args=(aufnahme.neu,), daemon=True).start()
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Seite)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    if not OPT.get("passwort"):
+        log("Kein Passwort gesetzt: Die Archiv-Seite zeigt nichts, bis eins in den App-Optionen steht")
+    if not OPT["stream"] or not OPT["schalter"]:
+        log("stream und schalter muessen in den Optionen stehen")
+        threading.Event().wait()
+    aufnahme.start()
+
+
+if __name__ == "__main__":
+    main()

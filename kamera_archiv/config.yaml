@@ -1,0 +1,36 @@
+name: Kamera-Archiv
+version: "0.1.0"
+slug: kamera_archiv
+description: Speichert Clips bei Bewegung und schreibt den Ton lokal mit.
+arch:
+  - aarch64
+  - amd64
+startup: application
+boot: auto
+init: false
+audio: true
+tmpfs: true
+homeassistant_api: true
+# Aufnahmen bleiben auf dem Geraet: weder im Medienordner noch im Backup
+backup_exclude:
+  - "*/clips"
+  - "*/clips/*"
+ports:
+  8766/tcp: 8766
+ports_description:
+  8766/tcp: Archiv-Seite (nur Heimnetz, mit Passwort)
+options:
+  stream: ""
+  schalter: ""
+  tage: 14
+  whisper: ""
+  sprache: "de"
+  empfindlichkeit: 3
+schema:
+  stream: str
+  schalter: str
+  tage: int(1,90)
+  whisper: str?
+  sprache: str
+  empfindlichkeit: int(1,5)
+  passwort: password?

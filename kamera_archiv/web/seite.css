@@ -1,0 +1,28 @@
+:root { color-scheme: light dark; --grund: #f6f4f1; --flaeche: #fff; --text: #211d19; --leise: #6b635b; --rand: #e2dcd5; --akzent: #b45309; }
+@media (prefers-color-scheme: dark) { :root { --grund: #171513; --flaeche: #23201d; --text: #f3eee8; --leise: #aaa097; --rand: #38332e; --akzent: #f59e42; } }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0 auto; max-width: 760px; padding: max(20px, env(safe-area-inset-top)) 16px 40px; background: var(--grund); color: var(--text); font: 16px/1.45 system-ui, sans-serif; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; margin-bottom: 16px; }
+h1 { margin: 0; font-size: 22px; }
+p { margin: 0; }
+#zustand, .leise, #leer { color: var(--leise); font-size: 14px; }
+#zustand.rot { color: #dc2626; font-weight: 600; }
+input, select, button { min-height: 44px; padding: 0 12px; border: 1px solid var(--rand); border-radius: 10px; background: var(--flaeche); color: inherit; font: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--akzent); outline-offset: 2px; }
+#anmeldung { display: grid; gap: 10px; max-width: 340px; }
+#leiste { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+#suche { flex: 1 1 200px; min-width: 0; }
+#liste { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.clip { overflow: hidden; border: 1px solid var(--rand); border-radius: 14px; background: var(--flaeche); }
+.kopf { display: grid; grid-template-columns: 128px 1fr; gap: 12px; align-items: center; width: 100%; padding: 0; border: 0; border-radius: 0; background: none; text-align: left; }
+.kopf img { display: block; width: 128px; aspect-ratio: 16 / 9; object-fit: cover; background: var(--rand); }
+.kopf span { min-width: 0; padding-right: 12px; }
+.kopf .auszug { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kopf strong { font-variant-numeric: tabular-nums; }
+.inhalt { padding: 12px; border-top: 1px solid var(--rand); }
+video { display: block; width: 100%; border-radius: 8px; background: #000; }
+.satz { display: grid; grid-template-columns: 48px 1fr; width: 100%; min-height: 36px; margin-top: 4px; padding: 6px 0; border: 0; background: none; text-align: left; }
+.satz span:first-child { color: var(--akzent); font-variant-numeric: tabular-nums; }
+.weg { margin-top: 12px; color: #dc2626; }
