@@ -37,6 +37,7 @@ MIN_FREI = 20 * 1024**3
 RATE = 16000
 MODELL = os.environ.get("ARCHIV_MODELL", "/app/modell.bin")
 BEDARF = 600
+WARM, HEISS = 75, 80
 
 
 def log(*teile):
@@ -245,6 +246,10 @@ class Aufnahme:
                 log("Aufnahme eingeschaltet" if soll else "Aufnahme ausgeschaltet")
                 if soll:
                     self.fehler, self.ton = 0, True
+                else:
+                    brich_mitschrift_ab()
+            if temperatur() >= HEISS:
+                brich_mitschrift_ab()
             if not self.an and self.prozess and self.prozess.poll() is None:
                 self.prozess.terminate()
             elif self.an and self.prozess and self.prozess.poll() is None and time.time() - self.letztes_bild > 45:
@@ -254,7 +259,7 @@ class Aufnahme:
             if bild != gemeldet:
                 try:
                     ha("states/sensor.kamera_archiv", {"state": self.zustand, "attributes": {
-                        "friendly_name": "Kamera-Archiv", "arbeitsspeicher_frei_mb": speicher_frei(), "icon": "mdi:cctv", "ton": self.ton}})
+                        "friendly_name": "Kamera-Archiv", "arbeitsspeicher_frei_mb": speicher_frei(), "temperatur": round(temperatur()), "icon": "mdi:cctv", "ton": self.ton}})
                     gemeldet = bild
                 except Exception:
                     pass
@@ -331,6 +336,22 @@ def speicher_frei():
     return int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 1024
 
 
+def temperatur():
+    """Prozessortemperatur in Grad, 0 wenn nicht lesbar."""
+    try:
+        return int(Path(os.environ.get("ARCHIV_TEMP", "/sys/class/thermal/thermal_zone0/temp")).read_text()) / 1000
+    except (OSError, ValueError):
+        return 0
+
+
+rechnet = None
+
+
+def brich_mitschrift_ab():
+    if rechnet and rechnet.poll() is None:
+        rechnet.kill()
+
+
 def erkenne(stuecke):
     """Alle Stuecke eines Clips in einem Lauf. Bei Speichermangel stirbt dieser Prozess vor allen anderen."""
     ordner = DATA / "mitschrift"
@@ -347,9 +368,18 @@ def erkenne(stuecke):
                 ton.writeframes(pcm.tobytes())
             dateien.append(str(datei))
         # -ac 768 rechnet nur 15 s Fenster statt 30 s, darum sind die Stuecke hoechstens 14 s lang
-        subprocess.run(["sh", "-c", 'echo 1000 > /proc/self/oom_score_adj; exec nice -n 19 "$@"', "sh", "whisper-cli",
+        global rechnet
+        rechnet = subprocess.Popen(["sh", "-c", 'echo 1000 > /proc/self/oom_score_adj; exec nice -n 19 "$@"', "sh", "whisper-cli",
                         "-m", MODELL, "-l", OPT["sprache"], "-t", "2", "-bs", "1", "-bo", "1", "-ac", "768", "-np", "-nt", "-otxt", *dateien],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=300 + 60 * len(stuecke))
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            ergebnis = rechnet.wait(timeout=300 + 60 * len(stuecke))
+        except subprocess.TimeoutExpired:
+            rechnet.kill()
+            rechnet.wait()
+            raise
+        if ergebnis:
+            raise subprocess.CalledProcessError(ergebnis, "whisper-cli")
         return [sauber(Path(d + ".txt").read_text(errors="replace")) for d in dateien]
     finally:
         shutil.rmtree(ordner, ignore_errors=True)
@@ -372,9 +402,10 @@ def mitschrift(neu):
                 daten = json.loads(meta.read_text())
                 if daten["status"] != "wartet":
                     continue
-                if (frei := speicher_frei()) < BEDARF:
+                frei, grad = speicher_frei(), temperatur()
+                if frei < BEDARF or grad >= WARM:
                     if not gemeldet:
-                        log(f"Mitschrift wartet auf freien Speicher ({frei} MB frei, {BEDARF} MB noetig)")
+                        log(f"Mitschrift wartet: {frei} MB frei, {grad:.0f} Grad")
                     gemeldet = True
                     break
                 gemeldet, beginn = False, time.time()
@@ -392,7 +423,7 @@ def mitschrift(neu):
                 continue
             except subprocess.CalledProcessError as fehler:
                 if fehler.returncode in (137, -9):
-                    log("Mitschrift wegen Speichermangel abgebrochen, spaeter neuer Versuch")
+                    log("Mitschrift abgebrochen (Hitze, Speichermangel oder ausgeschaltet), neuer Versuch in 10 Minuten")
                     time.sleep(600)
                     break
                 log("Mitschrift fehlgeschlagen:", meta.stem, fehler.returncode)
