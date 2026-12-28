@@ -1,7 +1,7 @@
 name: Kamera-Archiv
-version: "0.2.3"
+version: "0.3.0"
 slug: kamera_archiv
-description: Speichert Clips bei Bewegung und schreibt den Ton lokal mit.
+description: Speichert Clips, wenn Menschen zu sehen sind, und schreibt den Ton lokal mit.
 arch:
   - aarch64
   - amd64
@@ -24,6 +24,7 @@ options:
   schalter: ""
   tage: 14
   mitschrift: true
+  nur_menschen: true
   sprache: "de"
   empfindlichkeit: 3
 schema:
@@ -31,6 +32,7 @@ schema:
   schalter: str
   tage: int(1,90)
   mitschrift: bool
+  nur_menschen: bool
   sprache: str
   empfindlichkeit: int(1,5)
   passwort: password?

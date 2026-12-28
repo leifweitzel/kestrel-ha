@@ -1,0 +1,55 @@
+"""Prueft, ob in einem Clip ein Mensch zu sehen ist. Eigener Prozess, damit der Speicher danach wieder frei ist."""
+import json
+import os
+import subprocess
+import sys
+
+import numpy as np
+import onnxruntime as ort
+
+N = 416
+MODELL = os.environ.get("ARCHIV_YOLOX", "/app/yolox_tiny.onnx")
+SICHER, SCHWACH = 0.5, 0.35
+HOECHSTENS = 40
+
+
+def bilder(datei, dauer):
+    """Bilder alle 1,5 s, bei langen Clips entsprechend seltener."""
+    abstand = max(1.5, dauer / HOECHSTENS)
+    prozess = subprocess.Popen(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1", "-i", datei, "-an", "-vf",
+         f"fps=1/{abstand},scale={N}:{N}:force_original_aspect_ratio=decrease,pad={N}:{N}:0:0:color=0x727272",
+         "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"], stdout=subprocess.PIPE)
+    groesse = N * N * 3
+    try:
+        while len(roh := prozess.stdout.read(groesse)) == groesse:
+            yield np.frombuffer(roh, np.uint8).reshape(N, N, 3).transpose(2, 0, 1)[None].astype(np.float32)
+    finally:
+        prozess.kill()
+        prozess.wait()
+
+
+def main(datei, dauer):
+    o = ort.SessionOptions()
+    o.intra_op_num_threads = 1
+    o.enable_cpu_mem_arena = False
+    netz = ort.InferenceSession(MODELL, o, providers=["CPUExecutionProvider"])
+    eingang = netz.get_inputs()[0].name
+    schwach = gesehen = 0
+    hoechster = 0.0
+    for bild in bilder(datei, dauer):
+        gesehen += 1
+        aus = netz.run(None, {eingang: bild})[0][0]
+        wert = float((aus[:, 4] * aus[:, 5]).max())  # Klasse 0 ist "person"
+        hoechster = max(hoechster, wert)
+        schwach += wert >= SCHWACH
+        if wert >= SICHER or schwach >= 3:
+            print(json.dumps({"mensch": True, "wert": round(hoechster, 2)}))
+            return
+    if not gesehen:
+        sys.exit("keine Bilder lesbar")
+    print(json.dumps({"mensch": False, "wert": round(hoechster, 2)}))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], float(sys.argv[2]))

@@ -26,3 +26,5 @@ video { display: block; width: 100%; border-radius: 8px; background: #000; }
 .satz { display: grid; grid-template-columns: 48px 1fr; width: 100%; min-height: 36px; margin-top: 4px; padding: 6px 0; border: 0; background: none; text-align: left; }
 .satz span:first-child { color: var(--akzent); font-variant-numeric: tabular-nums; }
 .weg { margin-top: 12px; color: #dc2626; }
+#mehr { display: flex; align-items: center; gap: 8px; min-height: 44px; margin: -8px 0 8px; color: var(--leise); font-size: 14px; cursor: pointer; }
+#alle { width: 20px; height: 20px; min-height: 0; accent-color: var(--akzent); }

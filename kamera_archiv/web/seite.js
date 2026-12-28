@@ -29,7 +29,7 @@ function eintrag(c, mitTag) {
   const zeit = c.start.slice(11, 16) + " Uhr";
   const tag = mitTag ? new Date(c.start).toLocaleDateString("de-DE", { weekday: "short", day: "numeric", month: "numeric" }) + ", " : "";
   text.append(neu("strong", "", tag + zeit), neu("span", "leise", ` ${mmss(c.dauer)}`));
-  const auszug = { wartet: "Mitschrift folgt …", fehler: "Mitschrift fehlgeschlagen", ohne: c.ton ? "" : "Ohne Ton" }[c.status]
+  const auszug = { neu: "Wird geprüft …", aussortiert: "Kein Mensch erkannt", wartet: "Mitschrift folgt …", fehler: "Mitschrift fehlgeschlagen", ohne: c.ton ? "" : "Ohne Ton" }[c.status]
     ?? (c.text.map((t) => t[1]).join(" ") || "Nichts gesprochen");
   text.append(neu("span", "auszug leise", auszug));
   kopf.append(bild, text);
@@ -60,7 +60,7 @@ function eintrag(c, mitTag) {
 
 async function lade(leise) {
   const q = $("suche").value.trim();
-  const antwort = await fetch(`/api/clips?${new URLSearchParams({ tag: $("tag").value, q })}`);
+  const antwort = await fetch(`/api/clips?${new URLSearchParams({ tag: $("tag").value, q, ...($("alle").checked ? { alle: 1 } : {}) })}`);
   if (!antwort.ok) return status();
   const d = await antwort.json();
   const stand = JSON.stringify(d);
@@ -72,8 +72,10 @@ async function lade(leise) {
   $("tag").value = d.tag || vorher;
   $("tag").hidden = !d.tage.length;
   $("liste").replaceChildren(...d.clips.map((c) => eintrag(c, !d.tag)));
+  $("mehr").hidden = !d.aussortiert;
+  $("mehrtext").textContent = `${d.aussortiert} ohne Menschen auch zeigen`;
   $("leer").hidden = d.clips.length > 0;
-  $("leer").textContent = q ? "Dazu wurde nichts gefunden." : "Noch keine Aufnahmen.";
+  $("leer").textContent = q ? "Dazu wurde nichts gefunden." : d.aussortiert ? "Keine Aufnahmen mit Menschen." : "Noch keine Aufnahmen.";
 }
 
 $("anmeldung").onsubmit = async (e) => {
@@ -84,6 +86,7 @@ $("anmeldung").onsubmit = async (e) => {
   if (await status()) lade();
 };
 $("tag").onchange = () => { $("suche").value = ""; lade(); };
+$("alle").onchange = () => lade();
 let warte;
 $("suche").oninput = () => { clearTimeout(warte); warte = setTimeout(lade, 300); };
 setInterval(async () => { if (!document.hidden && (await status())) lade(true); }, 10000);
