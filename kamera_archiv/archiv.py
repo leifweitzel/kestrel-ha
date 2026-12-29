@@ -15,7 +15,7 @@ import threading
 import time
 import urllib.request
 import wave
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -44,6 +44,8 @@ MIN_FREI = 20 * 1024**3
 RATE = 16000
 MODELL = os.environ.get("ARCHIV_MODELL", "/app/modell.bin")
 BEDARF, BEDARF_AUFNAHME = 600, 900
+# MB freier Auslagerungsspeicher: ist er voll, beendet der Kernel Prozesse, auch die Aufnahme
+SWAP_START, SWAP_ENDE = 150, 40
 # Grad: ab WARM keine neue Mitschrift, ab PAUSE anhalten, bis WEITER abgekuehlt ist, ab HEISS abbrechen
 WARM, WEITER, PAUSE, HEISS = 75, 74, 78, 82
 
@@ -314,7 +316,7 @@ class Aufnahme:
         teil = ordner / f"{name}.part"
         subprocess.run(["nice", "-n", "5", "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                         "-i", "concat:" + "|".join(str(p) for p in sorted(auftrag.glob("*.ts"))),
-                        "-c", "copy", "-movflags", "+faststart", "-f", "mp4", str(teil)], check=True, timeout=900)
+                        "-c", "copy", "-metadata", f"creation_time={start.astimezone(timezone.utc):%Y-%m-%dT%H:%M:%SZ}", "-movflags", "+faststart", "-f", "mp4", str(teil)], check=True, timeout=900)
         for sekunde in (a["stelle"], 0):
             subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-ss", f"{sekunde:.1f}",
                             "-i", str(teil), "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5",
@@ -412,7 +414,7 @@ class Aufnahme:
             if bild != gemeldet:
                 try:
                     ha("states/sensor.kamera_archiv", {"state": self.zustand, "attributes": {
-                        "friendly_name": "Kamera-Archiv", "arbeitsspeicher_frei_mb": speicher_frei(), "temperatur": round(temperatur()), "icon": "mdi:cctv", "ton": self.ton}})
+                        "friendly_name": "Kamera-Archiv", "arbeitsspeicher_frei_mb": speicher_frei(), "auslagerung_frei_mb": swap_frei(), "temperatur": round(temperatur()), "icon": "mdi:cctv", "ton": self.ton}})
                     gemeldet = bild
                 except Exception:
                     pass
@@ -483,7 +485,10 @@ ABLAGE = threading.Lock()
 
 def speichere(pfad, daten):
     teil = pfad.with_suffix(".tmp")
-    teil.write_text(json.dumps(daten, ensure_ascii=False))
+    with teil.open("w") as datei:
+        datei.write(json.dumps(daten, ensure_ascii=False))
+        datei.flush()
+        os.fsync(datei.fileno())  # der Haken "Gesichert" soll auch einen Stromausfall ueberstehen
     teil.rename(pfad)
 
 
@@ -526,7 +531,7 @@ def aufraeumen():
                     try:
                         daten = json.loads(meta.read_text())
                     except (OSError, ValueError):
-                        daten = {}
+                        continue  # koennte gesichert sein
                     if daten.get("gesichert"):
                         continue
                     if (f"{meta.parent.name}T{meta.stem[:2]}:{meta.stem[2:4]}" < grenze or shutil.disk_usage(CLIPS).free < MIN_FREI
@@ -567,6 +572,12 @@ def speicher_frei():
     return int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 1024
 
 
+def swap_frei():
+    """Freier Auslagerungsspeicher in MB; ohne Auslagerung zaehlt er nicht."""
+    werte = dict(re.findall(r"(Swap\w+):\s+(\d+)", Path(os.environ.get("ARCHIV_MEMINFO", "/proc/meminfo")).read_text()))
+    return int(werte["SwapFree"]) // 1024 if int(werte["SwapTotal"]) else 99999
+
+
 def temperatur():
     """Prozessortemperatur in Grad, 0 wenn nicht lesbar."""
     try:
@@ -593,7 +604,9 @@ def kuehle():
         prozess = rechnet
         if prozess and prozess.poll() is None:
             grad = temperatur()
-            if grad >= HEISS:
+            if swap_frei() < SWAP_ENDE:
+                brich_mitschrift_ab("Speicher wird knapp")
+            elif grad >= HEISS:
                 brich_mitschrift_ab(f"{grad:.0f} Grad")
             elif grad >= PAUSE and angehalten is not prozess:
                 prozess.send_signal(signal.SIGSTOP)
@@ -658,9 +671,9 @@ def mitschrift(neu, aufnahme=None):
                     continue
                 bedarf = BEDARF_AUFNAHME if aufnahme and aufnahme.zustand == "nimmt auf" else BEDARF
                 frei, grad = speicher_frei(), temperatur()
-                if frei < bedarf or grad >= WARM:
+                if frei < bedarf or grad >= WARM or swap_frei() < SWAP_START:
                     if not gemeldet:
-                        log(f"Mitschrift wartet: {frei} MB frei, {grad:.0f} Grad")
+                        log(f"Mitschrift wartet: {frei} MB frei, {swap_frei()} MB Auslagerung frei, {grad:.0f} Grad")
                     gemeldet = True
                     break
                 gemeldet, beginn = False, time.time()
@@ -700,6 +713,8 @@ def mitschrift(neu, aufnahme=None):
 HEIMNETZE = [ipaddress.ip_network(n) for n in os.environ.get("ARCHIV_NETZE", "192.168.0.0/16").split(",")]
 NAME = re.compile(r"^/clip/(\d{4}-\d\d-\d\d)/(\d{6})\.(mp4|jpg)$")
 CLIP = re.compile(r"^/api/clip/(\d{4}-\d\d-\d\d)/(\d{6})$")
+LINK = re.compile(r"^/api/clip/(\d{4}-\d\d-\d\d/\d{6})/link$")
+TEILEN = re.compile(r"^/teilen/(\d{1,12})\.([0-9a-f]{64})/(\d{4}-\d\d-\d\d/\d{6})\.mp4$")
 ARTEN = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".mp4": "video/mp4", ".jpg": "image/jpeg"}
 versuche = {}
@@ -716,6 +731,11 @@ def schluessel():
 
 def ausweis(ablauf):
     return f"{ablauf}.{hmac.new(schluessel(), str(ablauf).encode(), 'sha256').hexdigest()}"
+
+
+def siegel(ablauf, clip):
+    """Fuer den iPhone-Kurzbefehl, der die Anmeldung der Seite nicht kennt: gilt nur fuer einen Clip und kurze Zeit."""
+    return hmac.new(schluessel(), f"teilen:{ablauf}:{clip}".encode(), "sha256").hexdigest()
 
 
 class Seite(BaseHTTPRequestHandler):
@@ -782,25 +802,32 @@ class Seite(BaseHTTPRequestHandler):
             pass
 
     def hole(self, url):
-        if url.path in ("/", "/seite.js", "/seite.css"):
-            datei = WEB / {"/": "index.html"}.get(url.path, url.path[1:])
+        if url.path in ("/", "/gesichert", "/seite.js", "/seite.css"):
+            datei = WEB / {"/": "index.html", "/gesichert": "index.html"}.get(url.path, url.path[1:])
             return self.antwort(200, datei.read_bytes(), ARTEN[datei.suffix])
         if url.path == "/api/status":
             drin = self.angemeldet()
             return self.antwort(200, {"angemeldet": drin, "passwort": bool(OPT.get("passwort")),
                                       **({"tage": OPT["tage"]} if drin else {})})
+        if m := TEILEN.match(url.path):
+            if not OPT.get("passwort") or int(m[1]) < time.time() or not hmac.compare_digest(m[2], siegel(m[1], m[3])):
+                return self.antwort(403, {"fehler": "Link abgelaufen"})
+            return self.datei(CLIPS / f"{m[3]}.mp4", laden=True)
         if not self.angemeldet():
             return self.antwort(401, {"fehler": "Nicht angemeldet"})
+        if m := LINK.match(url.path):
+            ablauf = int(time.time()) + 7200
+            return self.antwort(200, {"link": f"/teilen/{ablauf}.{siegel(ablauf, m[1])}/{m[1]}.mp4"})
         if url.path == "/api/clips":
             frage = parse_qs(url.query)
-            return self.antwort(200, self.liste(frage.get("tag", [""])[0], frage.get("q", [""])[0].strip().lower(), "alle" in frage))
+            return self.antwort(200, self.liste(frage.get("tag", [""])[0], frage.get("q", [""])[0].strip().lower(), "alle" in frage, "gesichert" in frage))
         if m := NAME.match(url.path):
             return self.datei(CLIPS / m[1] / f"{m[2]}.{m[3]}")
         self.antwort(404, {"fehler": "Nicht gefunden"})
 
-    def liste(self, tag, suche, alle=False):
+    def liste(self, tag, suche, alle=False, gesichert=False):
         tage = sorted((p.name for p in CLIPS.iterdir() if p.is_dir()), reverse=True) if CLIPS.exists() else []
-        wahl = tage if suche else [tag] if tag in tage else tage[:1]
+        wahl = tage if suche or gesichert else [tag] if tag in tage else tage[:1]
         clips = []
         aussortiert = 0
         for t in wahl:
@@ -808,6 +835,8 @@ class Seite(BaseHTTPRequestHandler):
                 try:
                     daten = json.loads(meta.read_text())
                 except (OSError, ValueError):
+                    continue
+                if gesichert and not daten.get("gesichert"):
                     continue
                 if suche and suche not in " ".join(x for _, x in daten["text"]).lower():
                     continue
@@ -819,9 +848,9 @@ class Seite(BaseHTTPRequestHandler):
                 clips.append({"id": f"{t}/{meta.stem}", **daten})
                 if len(clips) >= 1000:
                     break
-        return {"tage": tage, "tag": None if suche else (wahl or [None])[0], "clips": clips, "aussortiert": aussortiert}
+        return {"tage": tage, "tag": None if suche or gesichert else (wahl or [None])[0], "clips": clips, "aussortiert": aussortiert}
 
-    def datei(self, pfad):
+    def datei(self, pfad, laden=False):
         try:
             datei = pfad.open("rb")
         except FileNotFoundError:
@@ -840,6 +869,8 @@ class Seite(BaseHTTPRequestHandler):
             self.send_response(code)
             self.kopf(ARTEN[pfad.suffix])
             self.send_header("Accept-Ranges", "bytes")
+            if laden:
+                self.send_header("Content-Disposition", f'attachment; filename="Kamera_{pfad.parent.name}_{pfad.stem}.mp4"')
             if code == 206:
                 self.send_header("Content-Range", f"bytes {von}-{bis}/{groesse}")
             self.send_header("Content-Length", str(bis - von + 1))
@@ -918,6 +949,9 @@ def main():
     PUFFER.mkdir(parents=True, exist_ok=True)
     CLIPS.mkdir(parents=True, exist_ok=True)
     LAUFEND.mkdir(parents=True, exist_ok=True)
+    bestand, videos = alle_clips(), list(CLIPS.glob("*/*.mp4"))
+    gesichert = sum('"gesichert": true' in p.read_text(errors="replace") for p in bestand)
+    log(f"Archiv: {len(videos)} Videos ({sum(p.stat().st_size for p in videos) // 1024**2} MB), davon {gesichert} gesichert")
     aufnahme = Aufnahme()
     Seite.aufnahme = aufnahme
     signal.signal(signal.SIGTERM, aufnahme.ende)

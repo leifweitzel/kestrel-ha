@@ -1,5 +1,5 @@
 name: Kamera-Archiv
-version: "0.4.0"
+version: "0.5.0"
 slug: kamera_archiv
 description: Speichert Clips, wenn Menschen zu sehen sind, und schreibt den Ton lokal mit.
 arch:
