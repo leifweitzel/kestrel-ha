@@ -4,6 +4,7 @@ import hmac
 import ipaddress
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -29,15 +30,20 @@ HA_API = os.environ.get("HA_API", "http://supervisor/core/api")
 TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 PORT = int(os.environ.get("ARCHIV_PORT", "8766"))
 CLIPS = DATA / "clips"
+LAUFEND = DATA / "laufend"
 OPT = json.loads((DATA / "options.json").read_text())
 
 BREITE, HOEHE, BILDER = 160, 90, 4
-VORLAUF, NACHLAUF, MAX_CLIP = 7, 15, 600
+VORLAUF, NACHLAUF, MAX_CLIP = 7, 15, int(os.environ.get("ARCHIV_MAX_CLIP", "1800"))
+# Ohne Bewegung alle BLICK Sekunden nachsehen, ob noch jemand da ist. Ende nach FEHLBLICKE leeren Bildern
+# oder nach RUHE Sekunden ganz ohne Bewegung (jemand schlaeft, oder etwas sieht nur aus wie ein Mensch).
+BLICK, FEHLBLICKE, RUHE = 10, 3, int(os.environ.get("ARCHIV_RUHE", "600"))
+MENSCH_BLEIBT = 0.35
 SEGMENT = 4
 MIN_FREI = 20 * 1024**3
 RATE = 16000
 MODELL = os.environ.get("ARCHIV_MODELL", "/app/modell.bin")
-BEDARF = 600
+BEDARF, BEDARF_AUFNAHME = 600, 900
 # Grad: ab WARM keine neue Mitschrift, ab PAUSE anhalten, bis WEITER abgekuehlt ist, ab HEISS abbrechen
 WARM, WEITER, PAUSE, HEISS = 75, 74, 78, 82
 
@@ -100,6 +106,39 @@ class Bewegung:
 
 # ---------- Aufnahme ----------
 
+class Blick:
+    """Sieht in einem laufenden Ereignis nach, ob ein Mensch im Bild ist. Der Erkenner laeuft nur, solange er gebraucht wird."""
+
+    def __init__(self):
+        self.prozess = None
+
+    def wert(self, datei):
+        """Sicherheit 0 bis 1, None bei einem Fehler."""
+        try:
+            if not self.prozess or self.prozess.poll() is not None:
+                self.prozess = subprocess.Popen(
+                    ["sh", "-c", 'echo 950 > /proc/self/oom_score_adj; exec nice -n 10 "$@"', "sh", "python3",
+                     str(Path(__file__).parent / "mensch.py"), "--laufend"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            waechter = threading.Timer(30, self.prozess.kill)
+            waechter.start()
+            try:
+                self.prozess.stdin.write(f"{datei}\n")
+                self.prozess.stdin.flush()
+                return json.loads(self.prozess.stdout.readline())
+            finally:
+                waechter.cancel()
+        except (OSError, ValueError):
+            self.schluss()
+            return None
+
+    def schluss(self):
+        if self.prozess:
+            self.prozess.kill()
+            self.prozess.communicate()
+            self.prozess = None
+
+
 class Aufnahme:
     def __init__(self):
         self.zustand = "aus"
@@ -109,6 +148,7 @@ class Aufnahme:
         self.neu = threading.Event()
         self.frisch = threading.Event()
         self.fehler = 0
+        self.auftraege = queue.Queue()
 
     def soll(self):
         """Schalter in HA. Unbekannt heisst: nichts Neues starten, Laufendes weiterlaufen lassen."""
@@ -136,11 +176,11 @@ class Aufnahme:
         return befehl
 
     def segmente(self):
-        return [(datetime.strptime(p.stem, "%Y%m%d-%H%M%S").timestamp(), p) for p in sorted(PUFFER.glob("*.ts"))]
+        return [(datetime.strptime(p.stem, "%Y%m%d-%H%M%S").timestamp(), p) for p in sorted([*PUFFER.glob("*.ts"), *LAUFEND.glob("*.ts")], key=lambda p: p.name)]
 
     def lauf(self):
         """Ein ffmpeg-Durchgang: Bilder pruefen, Puffer pflegen, Ereignisse schneiden."""
-        for p in PUFFER.glob("*.ts"):
+        for _, p in self.segmente():
             p.unlink()
         self.prozess = subprocess.Popen(self.befehl(), stdout=subprocess.PIPE)
         beginn = self.letztes_bild = time.time()
@@ -160,68 +200,155 @@ class Aufnahme:
             # die ersten Sekunden regelt die Kamera die Belichtung ein
             if bewegung.pruefe(np.frombuffer(roh, np.uint8).reshape(HOEHE, BREITE)) and jetzt - beginn > 3:
                 if self.ereignis is None:
-                    self.ereignis = {"von": jetzt, "letzte": jetzt}
+                    self.ereignis = {"von": jetzt, "letzte": jetzt, "mensch": 0, "leer": 0, "wert": 0}
                     self.zustand = "nimmt auf"
                     log("Bewegung")
-                self.ereignis["letzte"] = jetzt
+                self.ereignis.update(letzte=jetzt, leer=0)
             e = self.ereignis
-            if e and (jetzt - e["letzte"] > NACHLAUF + SEGMENT + 1 or jetzt - e["von"] > MAX_CLIP):
-                weiter = jetzt - e["letzte"] <= NACHLAUF
-                bis = jetzt if weiter else e["letzte"] + NACHLAUF
-                self.schneide(e["von"] - (0 if e.get("folge") else VORLAUF), bis, e["von"])
-                self.ereignis = {"von": jetzt, "letzte": e["letzte"], "folge": True} if weiter else None
+            if e and ((vorbei := self.vorbei(e, jetzt)) or jetzt - e["von"] > MAX_CLIP):
+                bis = min(jetzt, max(e["letzte"], e["mensch"]) + NACHLAUF) if vorbei else jetzt
+                self.schneide(e["von"] - (0 if e.get("folge") else VORLAUF), bis, e)
+                weiter = not vorbei
+                self.ereignis = {**e, "von": jetzt, "wert": 0, "folge": True} if weiter else None
                 self.zustand = "nimmt auf" if weiter else "bereit"
             if not self.ton and self.ereignis is None and jetzt - beginn > 300:
                 log("Versuche wieder mit Ton")
                 self.ton, self.fehler = True, 0
                 self.prozess.terminate()
                 break
-            if self.ereignis is None and jetzt - letzte_pflege > SEGMENT:
+            if jetzt - letzte_pflege > SEGMENT:
                 letzte_pflege = jetzt
-                for start, p in self.segmente():
-                    if start < jetzt - VORLAUF - 3 * SEGMENT:
-                        p.unlink()
+                if self.ereignis:
+                    self.lagere_aus()
+                else:
+                    for start, p in self.segmente():
+                        if start < jetzt - VORLAUF - 3 * SEGMENT:
+                            p.unlink()
         self.prozess.wait()
         # Abbruch oder Ausschalten: Begonnenes noch sichern
         if self.ereignis:
             e, self.ereignis = self.ereignis, None
-            self.schneide(e["von"] - VORLAUF, time.time(), e["von"], alles=True)
+            self.schneide(e["von"] - (0 if e.get("folge") else VORLAUF), time.time(), e, alles=True)
 
-    def schneide(self, von, bis, bewegung, alles=False):
+    def vorbei(self, e, jetzt):
+        """Ein Ereignis endet erst, wenn sich nichts mehr bewegt und auch niemand mehr zu sehen ist."""
+        ruhig = jetzt - e["letzte"]
+        return ruhig > NACHLAUF + SEGMENT + 1 and (not OPT["nur_menschen"] or e["leer"] >= FEHLBLICKE or ruhig > RUHE)
+
+    def lagere_aus(self):
+        """Lange Aufnahmen sammeln sich auf der SSD, nicht im Arbeitsspeicher."""
+        for _, p in self.segmente()[:-1]:
+            if p.parent == PUFFER:
+                try:
+                    shutil.move(p, LAUFEND / p.name)
+                except OSError as fehler:
+                    log("Auslagern fehlgeschlagen:", fehler)
+                    return
+
+    def blicke(self):
+        """Eigener Faden, damit das Lesen der Kamera nie auf die Erkennung wartet."""
+        blick, zuletzt = Blick(), 0
+        while not self.schluss:
+            time.sleep(1)
+            e, jetzt = self.ereignis, time.time()
+            if e is None:
+                blick.schluss()
+                continue
+            if jetzt - e["letzte"] < 6 or jetzt - zuletzt < BLICK:
+                continue
+            fertig = self.segmente()[:-1]
+            if not fertig:
+                continue
+            zuletzt = jetzt
+            pfad = fertig[-1][1]
+            wert = blick.wert(pfad)
+            if wert is None and not pfad.exists():
+                wert = blick.wert(LAUFEND / pfad.name)  # wurde gerade ausgelagert
+            # beim Teilen langer Aufnahmen gibt es inzwischen ein neues Ereignis
+            e = self.ereignis
+            if e is None:
+                continue
+            e["wert"] = max(e["wert"], wert or 0)
+            if wert is not None and wert >= MENSCH_BLEIBT:
+                e.update(mensch=jetzt, leer=0)
+            else:
+                e["leer"] += 1
+        blick.schluss()
+
+    def schneide(self, von, bis, e, alles=False):
+        """Legt die Teile eines Clips beiseite; zusammengesetzt werden sie im Hintergrund."""
         segmente = self.segmente()
         fertig = segmente if alles else segmente[:-1]
         starts = [s for s, _ in segmente] + [time.time()]
         wahl = [(s, p) for i, (s, p) in enumerate(fertig) if starts[i + 1] > von and s < bis]
         if not wahl:
             return
-        start = datetime.fromtimestamp(wahl[0][0])
+        try:
+            auftrag = LAUFEND / f"{wahl[0][0]:.0f}"
+            auftrag.mkdir()
+            for _, p in wahl:
+                shutil.move(p, auftrag / p.name)
+            speichere(auftrag / "auftrag.json", {"start": wahl[0][0], "dauer": starts[segmente.index(wahl[-1]) + 1] - wahl[0][0],
+                                                 "stelle": max(0, e["von"] - wahl[0][0]), "ton": self.ton, "wert": e["wert"]})
+            self.auftraege.put(auftrag)
+        except OSError as fehler:
+            log("Clip fehlgeschlagen:", fehler)
+
+    def setze_zusammen(self):
+        while True:
+            auftrag = self.auftraege.get()
+            try:
+                self.clip(auftrag, json.loads((auftrag / "auftrag.json").read_text()))
+            except Exception as fehler:
+                log("Clip fehlgeschlagen:", fehler)
+            shutil.rmtree(auftrag, ignore_errors=True)
+            self.auftraege.task_done()
+
+    def clip(self, auftrag, a):
+        start = datetime.fromtimestamp(a["start"])
         ordner = CLIPS / start.strftime("%Y-%m-%d")
         ordner.mkdir(parents=True, exist_ok=True)
         name = start.strftime("%H%M%S")
         while (ordner / f"{name}.json").exists():
             name = f"{int(name) + 1:06d}"
         teil = ordner / f"{name}.part"
-        try:
-            subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                            "-i", "concat:" + "|".join(str(p) for _, p in wahl),
-                            "-c", "copy", "-movflags", "+faststart", "-f", "mp4", str(teil)], check=True, timeout=120)
-            stelle = max(0, bewegung - wahl[0][0])
-            for sekunde in (stelle, 0):
-                subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-ss", f"{sekunde:.1f}",
-                                "-i", str(teil), "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5",
-                                str(ordner / f"{name}.jpg")], timeout=60)
-                if (ordner / f"{name}.jpg").exists():
-                    break
-            teil.rename(ordner / f"{name}.mp4")
-            dauer = starts[segmente.index(wahl[-1]) + 1] - wahl[0][0]
-            speichere(ordner / f"{name}.json", {"start": start.isoformat(), "dauer": round(dauer), "ton": self.ton,
-                                                "status": "neu" if OPT["nur_menschen"] else nach_pruefung(self.ton), "text": []})
-            log(f"Clip {start:%H:%M:%S}, {dauer:.0f} s")
-            self.frisch.set()
-            self.neu.set()
-        except Exception as fehler:
-            log("Clip fehlgeschlagen:", fehler)
-            teil.unlink(missing_ok=True)
+        subprocess.run(["nice", "-n", "5", "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                        "-i", "concat:" + "|".join(str(p) for p in sorted(auftrag.glob("*.ts"))),
+                        "-c", "copy", "-movflags", "+faststart", "-f", "mp4", str(teil)], check=True, timeout=900)
+        for sekunde in (a["stelle"], 0):
+            subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-ss", f"{sekunde:.1f}",
+                            "-i", str(teil), "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5",
+                            str(ordner / f"{name}.jpg")], timeout=60)
+            if (ordner / f"{name}.jpg").exists():
+                break
+        teil.rename(ordner / f"{name}.mp4")
+        gesehen = OPT["nur_menschen"] and a["wert"] >= 0.5
+        speichere(ordner / f"{name}.json", {
+            "start": start.isoformat(), "dauer": round(a["dauer"]), "ton": a["ton"], "text": [],
+            "status": "neu" if OPT["nur_menschen"] and not gesehen else nach_pruefung(a["ton"]),
+            **({"mensch": True, "wert": a["wert"]} if gesehen else {})})
+        log(f"Clip {start:%H:%M:%S}, {a['dauer']:.0f} s" + (f", Mensch gesehen ({a['wert']})" if gesehen else ""))
+        self.frisch.set()
+        self.neu.set()
+
+    def rette(self):
+        """Nach einem Absturz oder Stromausfall: begonnene Clips noch zusammensetzen."""
+        for auftrag in sorted(p for p in LAUFEND.iterdir() if p.is_dir()):
+            if (auftrag / "auftrag.json").exists():
+                self.auftraege.put(auftrag)
+            else:
+                for p in auftrag.glob("*.ts"):
+                    p.rename(LAUFEND / p.name)
+                shutil.rmtree(auftrag, ignore_errors=True)
+        lose = [x for x in self.segmente() if x[1].parent == LAUFEND]
+        if lose:
+            log("Rette eine unterbrochene Aufnahme")
+            auftrag = LAUFEND / f"{lose[0][0]:.0f}"
+            auftrag.mkdir()
+            for _, p in lose:
+                p.rename(auftrag / p.name)
+            speichere(auftrag / "auftrag.json", {"start": lose[0][0], "dauer": lose[-1][0] + SEGMENT - lose[0][0], "stelle": 0, "ton": True, "wert": 0})
+            self.auftraege.put(auftrag)
 
     def ende(self, *_):
         """Beim Stoppen der App den laufenden Clip noch sichern."""
@@ -231,7 +358,9 @@ class Aufnahme:
             self.prozess.terminate()
 
     def start(self):
-        threading.Thread(target=self.waechter, daemon=True).start()
+        self.rette()
+        for faden in (self.waechter, self.setze_zusammen, self.blicke):
+            threading.Thread(target=faden, daemon=True).start()
         while not self.schluss:
             if not self.an:
                 self.zustand = "aus"
@@ -248,6 +377,10 @@ class Aufnahme:
                 elif self.fehler > 4 and self.fehler % 10 == 0:
                     self.ton = True
                 time.sleep(min(60, 3 * self.fehler))
+        # was nicht mehr fertig wird, holt der naechste Start nach
+        self.auftraege.join()
+        for _, p in self.segmente():
+            p.unlink(missing_ok=True)
 
     an = False
     schluss = False
@@ -354,6 +487,16 @@ def speichere(pfad, daten):
     teil.rename(pfad)
 
 
+def aendere(meta, **neu):
+    """Einzelne Angaben aendern, ohne gleichzeitige Aenderungen zu ueberschreiben. None entfernt eine Angabe."""
+    with ABLAGE:
+        if not meta.exists():
+            return False
+        daten = {**json.loads(meta.read_text()), **neu}
+        speichere(meta, {k: v for k, v in daten.items() if v is not None})
+        return True
+
+
 def alle_clips():
     """Alle Metadateien; ein Tagesordner darf waehrenddessen verschwinden."""
     gefunden = []
@@ -379,10 +522,16 @@ def aufraeumen():
         try:
             grenze = (datetime.now() - timedelta(days=OPT["tage"])).isoformat()
             for meta in alle_clips():
-                if f"{meta.parent.name}T{meta.stem[:2]}:{meta.stem[2:4]}" < grenze or shutil.disk_usage(CLIPS).free < MIN_FREI:
-                    loesche(meta)
-                elif json.loads(meta.read_text()).get("weg_ab", "9") < datetime.now().isoformat():
-                    loesche(meta)
+                with ABLAGE:
+                    try:
+                        daten = json.loads(meta.read_text())
+                    except (OSError, ValueError):
+                        daten = {}
+                    if daten.get("gesichert"):
+                        continue
+                    if (f"{meta.parent.name}T{meta.stem[:2]}:{meta.stem[2:4]}" < grenze or shutil.disk_usage(CLIPS).free < MIN_FREI
+                            or daten.get("weg_ab", "9") < datetime.now().isoformat()):
+                        loesche(meta)
             # Reste abgebrochener Schnitte
             for rest in [*CLIPS.glob("*/*.part"), *CLIPS.glob("*/*.tmp")]:
                 if time.time() - rest.stat().st_mtime > 3600:
@@ -507,10 +656,9 @@ def mitschrift(neu, aufnahme=None):
                 daten = json.loads(meta.read_text())
                 if daten["status"] != "wartet" or OPT["nur_menschen"] and "mensch" not in daten:
                     continue
-                if aufnahme and aufnahme.zustand == "nimmt auf":
-                    break  # erst aufnehmen, dann rechnen
+                bedarf = BEDARF_AUFNAHME if aufnahme and aufnahme.zustand == "nimmt auf" else BEDARF
                 frei, grad = speicher_frei(), temperatur()
-                if frei < BEDARF or grad >= WARM:
+                if frei < bedarf or grad >= WARM:
                     if not gemeldet:
                         log(f"Mitschrift wartet: {frei} MB frei, {grad:.0f} Grad")
                     gemeldet = True
@@ -521,11 +669,13 @@ def mitschrift(neu, aufnahme=None):
                                      stdout=subprocess.PIPE, check=True, timeout=300).stdout
                 pcm = np.frombuffer(roh, np.int16)
                 stellen = sprechstellen(pcm)
-                texte = erkenne([pcm[a:b] for a, b in stellen]) if stellen else []
+                # in Haeppchen, damit ein Abbruch bei langen Clips nicht alles kostet
+                texte = daten.get("texte", [])
+                while len(texte) < len(stellen):
+                    texte = texte + erkenne([pcm[a:b] for a, b in stellen[len(texte):len(texte) + 12]])
+                    aendere(meta, texte=texte)
                 text = [[round(a / RATE), t] for (a, _), t in zip(stellen, texte) if t]
-                with ABLAGE:
-                    if meta.exists():
-                        speichere(meta, {**daten, "status": "fertig", "text": text})
+                aendere(meta, status="fertig", text=text, texte=None)
                 pause = 600
                 log(f"Mitschrift {meta.stem}: {len(stellen)} Stellen in {time.time() - beginn:.0f} s")
             except FileNotFoundError:
@@ -537,11 +687,10 @@ def mitschrift(neu, aufnahme=None):
                     pause = min(3600, pause * 2)
                     break
                 log("Mitschrift fehlgeschlagen:", meta.stem, fehler.returncode)
-                speichere(meta, {**daten, "status": "fehler"})
+                aendere(meta, status="fehler", texte=None)
             except Exception as fehler:
                 log("Mitschrift fehlgeschlagen:", meta.stem, fehler)
-                if meta.exists():
-                    speichere(meta, {**daten, "status": "fehler"})
+                aendere(meta, status="fehler", texte=None)
         neu.wait(60)
         neu.clear()
 
@@ -618,7 +767,7 @@ class Seite(BaseHTTPRequestHandler):
         self.bearbeite(self.hole)
 
     def do_POST(self):
-        self.bearbeite(self.anmelden)
+        self.bearbeite(self.sichere if self.path.startswith("/api/clip/") else self.anmelden)
 
     def do_DELETE(self):
         self.bearbeite(self.entferne)
@@ -639,7 +788,7 @@ class Seite(BaseHTTPRequestHandler):
         if url.path == "/api/status":
             drin = self.angemeldet()
             return self.antwort(200, {"angemeldet": drin, "passwort": bool(OPT.get("passwort")),
-                                      **({"zustand": self.aufnahme.zustand, "ton": self.aufnahme.ton, "tage": OPT["tage"]} if drin else {})})
+                                      **({"tage": OPT["tage"]} if drin else {})})
         if not self.angemeldet():
             return self.antwort(401, {"fehler": "Nicht angemeldet"})
         if url.path == "/api/clips":
@@ -662,10 +811,11 @@ class Seite(BaseHTTPRequestHandler):
                     continue
                 if suche and suche not in " ".join(x for _, x in daten["text"]).lower():
                     continue
-                if daten["status"] == "aussortiert":
+                if daten["status"] == "aussortiert" and not daten.get("gesichert"):
                     aussortiert += 1
                     if not alle:
                         continue
+                daten.pop("texte", None)
                 clips.append({"id": f"{t}/{meta.stem}", **daten})
                 if len(clips) >= 1000:
                     break
@@ -721,12 +871,33 @@ class Seite(BaseHTTPRequestHandler):
         dauer = 60 * 86400
         self.antwort(200, {"ok": True}, Set_Cookie=f"archiv={ausweis(int(jetzt) + dauer)}; Max-Age={dauer}; Path=/; HttpOnly; SameSite=Strict")
 
+    def sichere(self, url):
+        """Haken setzen oder wegnehmen: Gesichertes wird nie von selbst geloescht."""
+        laenge = int(self.headers.get("Content-Length") or 0)
+        if not 0 <= laenge <= 1000:
+            self.close_connection = True
+            return self.antwort(400, {"fehler": "Ungueltig"})
+        koerper = self.rfile.read(laenge)
+        if not self.angemeldet():
+            return self.antwort(401, {"fehler": "Nicht angemeldet"})
+        try:
+            wert = json.loads(koerper)["gesichert"]
+        except (ValueError, KeyError, TypeError):
+            wert = None
+        if not isinstance(wert, bool):
+            return self.antwort(400, {"fehler": "Ungueltig"})
+        m = CLIP.match(url.path)
+        if not m or not aendere(CLIPS / m[1] / f"{m[2]}.json", gesichert=wert or None):
+            return self.antwort(404, {"fehler": "Nicht gefunden"})
+        self.antwort(200, {"gesichert": wert})
+
     def entferne(self, url):
         if not self.angemeldet():
             return self.antwort(401, {"fehler": "Nicht angemeldet"})
         if not (m := CLIP.match(url.path)):
             return self.antwort(404, {"fehler": "Nicht gefunden"})
-        loesche(CLIPS / m[1] / f"{m[2]}.json")
+        with ABLAGE:
+            loesche(CLIPS / m[1] / f"{m[2]}.json")
         self.antwort(200, {"ok": True})
 
 
@@ -746,6 +917,7 @@ def main():
     log(f"Freier Arbeitsspeicher: {speicher_frei()} MB")
     PUFFER.mkdir(parents=True, exist_ok=True)
     CLIPS.mkdir(parents=True, exist_ok=True)
+    LAUFEND.mkdir(parents=True, exist_ok=True)
     aufnahme = Aufnahme()
     Seite.aufnahme = aufnahme
     signal.signal(signal.SIGTERM, aufnahme.ende)

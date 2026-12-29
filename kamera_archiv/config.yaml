@@ -1,5 +1,5 @@
 name: Kamera-Archiv
-version: "0.3.0"
+version: "0.4.0"
 slug: kamera_archiv
 description: Speichert Clips, wenn Menschen zu sehen sind, und schreibt den Ton lokal mit.
 arch:
@@ -14,6 +14,8 @@ homeassistant_api: true
 backup_exclude:
   - "*/clips"
   - "*/clips/*"
+  - "*/laufend"
+  - "*/laufend/*"
   - "*/mitschrift"
 ports:
   8766/tcp: 8766
@@ -22,7 +24,7 @@ ports_description:
 options:
   stream: ""
   schalter: ""
-  tage: 14
+  tage: 7
   mitschrift: true
   nur_menschen: true
   sprache: "de"

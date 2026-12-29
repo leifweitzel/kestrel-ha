@@ -1,8 +1,8 @@
 const $ = (id) => document.getElementById(id);
 const neu = (art, klasse, text) => Object.assign(document.createElement(art), { className: klasse || "", textContent: text || "" });
-const ZUSTAND = { aus: "Ausgeschaltet", verbindet: "Verbindet …", bereit: "Wartet auf Bewegung", "nimmt auf": "Nimmt gerade auf", gestoert: "Kamera nicht erreichbar" };
 const mmss = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 let gezeigt = "";
+let tage;
 
 async function status() {
   try {
@@ -10,8 +10,8 @@ async function status() {
     $("anmeldung").hidden = s.angemeldet;
     $("archiv").hidden = !s.angemeldet;
     if (!s.passwort) $("hinweis").textContent = "Bitte zuerst in Home Assistant in den Optionen der App ein Passwort setzen.";
-    $("zustand").textContent = s.angemeldet ? ZUSTAND[s.zustand] + (s.ton || s.zustand === "aus" ? "" : " (ohne Ton)") : "";
-    $("zustand").className = s.zustand === "nimmt auf" ? "rot" : "";
+    tage = s.tage;
+    $("zustand").textContent = "";
     return s.angemeldet;
   } catch {
     $("zustand").textContent = "Keine Verbindung";
@@ -33,7 +33,26 @@ function eintrag(c, mitTag) {
     ?? (c.text.map((t) => t[1]).join(" ") || "Nichts gesprochen");
   text.append(neu("span", "auszug leise", auszug));
   kopf.append(bild, text);
-  li.append(kopf);
+  const sichern = neu("label", "sichern");
+  const haken = neu("input");
+  haken.type = "checkbox"; haken.checked = Boolean(c.gesichert);
+  haken.setAttribute("aria-label", `Aufnahme von ${zeit} sichern, nicht nach ${tage} Tagen löschen`);
+  const wort = neu("span", "", haken.checked ? "Gesichert" : "Sichern");
+  haken.onchange = async () => {
+    haken.disabled = true;
+    const a = await fetch(`/api/clip/${c.id}`, { method: "POST", body: JSON.stringify({ gesichert: haken.checked }) }).catch(() => null);
+    haken.disabled = false;
+    if (a?.ok) c.gesichert = haken.checked;
+    else {
+      haken.checked = Boolean(c.gesichert);
+      alert("Das hat nicht geklappt. Bitte noch einmal versuchen.");
+    }
+    wort.textContent = haken.checked ? "Gesichert" : "Sichern";
+  };
+  sichern.append(haken, wort);
+  const zeile = neu("div", "zeile");
+  zeile.append(kopf, sichern);
+  li.append(zeile);
   kopf.onclick = () => {
     const offen = li.querySelector(".inhalt");
     kopf.setAttribute("aria-expanded", String(!offen));
@@ -50,7 +69,7 @@ function eintrag(c, mitTag) {
     }
     const weg = neu("button", "weg", "Aufnahme löschen");
     weg.onclick = async () => {
-      if (confirm(`Aufnahme von ${zeit} endgültig löschen?`) && (await fetch(`/api/clip/${c.id}`, { method: "DELETE" })).ok) li.remove();
+      if (confirm(`${c.gesichert ? "Diese Aufnahme ist gesichert. " : ""}Aufnahme von ${zeit} endgültig löschen?`) && (await fetch(`/api/clip/${c.id}`, { method: "DELETE" })).ok) li.remove();
     };
     inhalt.append(weg);
     li.append(inhalt);
