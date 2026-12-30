@@ -1,5 +1,5 @@
 name: Kamera-Archiv
-version: "0.5.0"
+version: "0.6.0"
 slug: kamera_archiv
 description: Speichert Clips, wenn Menschen zu sehen sind, und schreibt den Ton lokal mit.
 arch:
@@ -26,6 +26,8 @@ options:
   schalter: ""
   tage: 7
   mitschrift: true
+  mitschrift_von: 1
+  mitschrift_bis: 8
   nur_menschen: true
   sprache: "de"
   empfindlichkeit: 3
@@ -34,6 +36,9 @@ schema:
   schalter: str
   tage: int(1,90)
   mitschrift: bool
+  # volle Stunden, gleiche Werte heissen rund um die Uhr
+  mitschrift_von: int(0,23)
+  mitschrift_bis: int(0,23)
   nur_menschen: bool
   sprache: str
   empfindlichkeit: int(1,5)

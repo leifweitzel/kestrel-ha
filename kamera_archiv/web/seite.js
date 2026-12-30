@@ -63,7 +63,7 @@ function eintrag(c, mitTag) {
   const zeit = c.start.slice(11, 16) + " Uhr";
   const tag = mitTag ? new Date(c.start).toLocaleDateString("de-DE", { weekday: "short", day: "numeric", month: "numeric" }) + ", " : "";
   text.append(neu("strong", "", tag + zeit), neu("span", "leise", ` ${mmss(c.dauer)}`));
-  const auszug = { neu: "Wird geprüft …", aussortiert: "Kein Mensch erkannt", wartet: "Mitschrift folgt …", fehler: "Mitschrift fehlgeschlagen", ohne: c.ton ? "" : "Ohne Ton" }[c.status]
+  const auszug = { neu: "Wird geprüft …", aussortiert: "Kein Mensch erkannt", wartet: "Mitschrift folgt nachts", fehler: "Mitschrift fehlgeschlagen", ohne: c.ton ? "" : "Ohne Ton" }[c.status]
     ?? (c.text.map((t) => t[1]).join(" ") || "Nichts gesprochen");
   text.append(neu("span", "auszug leise", auszug));
   kopf.append(bild, text);

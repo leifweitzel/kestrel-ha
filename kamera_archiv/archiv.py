@@ -658,6 +658,13 @@ def sauber(text):
     return "" if re.search(r"Untertitel|Amara\.org|Copyright WDR|^Vielen Dank( fürs Zuschauen)?\.?$", text) or not re.search(r"\w", text) else text
 
 
+def mitschrift_zeit(stunde=None):
+    """Nachts ist der Pi frei; das Fenster darf ueber Mitternacht gehen."""
+    von, bis = OPT.get("mitschrift_von", 0), OPT.get("mitschrift_bis", 0)
+    stunde = datetime.now().hour if stunde is None else stunde
+    return von == bis or (von <= stunde < bis if von < bis else stunde >= von or stunde < bis)
+
+
 def mitschrift(neu, aufnahme=None):
     if not OPT["mitschrift"]:
         return
@@ -665,6 +672,8 @@ def mitschrift(neu, aufnahme=None):
     pause = 600
     while True:
         for meta in alle_clips():
+            if not mitschrift_zeit():
+                break
             try:
                 daten = json.loads(meta.read_text())
                 if daten["status"] != "wartet" or OPT["nur_menschen"] and "mensch" not in daten:
@@ -684,9 +693,11 @@ def mitschrift(neu, aufnahme=None):
                 stellen = sprechstellen(pcm)
                 # in Haeppchen, damit ein Abbruch bei langen Clips nicht alles kostet
                 texte = daten.get("texte", [])
-                while len(texte) < len(stellen):
+                while len(texte) < len(stellen) and mitschrift_zeit():
                     texte = texte + erkenne([pcm[a:b] for a, b in stellen[len(texte):len(texte) + 12]])
                     aendere(meta, texte=texte)
+                if len(texte) < len(stellen):
+                    break  # Morgen: der Rest folgt in der naechsten Nacht
                 text = [[round(a / RATE), t] for (a, _), t in zip(stellen, texte) if t]
                 aendere(meta, status="fertig", text=text, texte=None)
                 pause = 600
